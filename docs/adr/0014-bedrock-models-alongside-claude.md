@@ -5,6 +5,7 @@ Date: 2026-09-28
 ## Status
 
 Accepted.
+Amended by [0018](0018-claude-on-amazon-bedrock.md): Claude itself now runs on Amazon Bedrock, on the same key.
 Amends [0004](0004-anthropic-claude-platform-migration.md): 0004 decided that every offered model is a Claude model served by the Claude Platform on AWS,
 "explicitly **not** Amazon Bedrock", and kept OpenRouter for callers who bring their own key.
 That still holds for Claude.

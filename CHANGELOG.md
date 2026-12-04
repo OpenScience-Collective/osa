@@ -13,6 +13,10 @@ the version being released and start a new `[Unreleased]` section above it.
 
 ## [Unreleased]
 
+### Changed
+
+- **Platform-funded Claude runs on Amazon Bedrock (#776)**: Claude Haiku 5.5 and Sonnet 5.5 are served from Bedrock on the platform's Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`), through the Anthropic Messages API, so native citations, prompt caching and thinking work as before. The Claude Platform on AWS path is retired but kept selectable with `CLAUDE_BACKEND=claude_platform_aws`; a caller's own Anthropic key still goes to api.anthropic.com. See ADR 0018.
+
 ## [0.8.22] - 2026-11-13
 
 ### Added
