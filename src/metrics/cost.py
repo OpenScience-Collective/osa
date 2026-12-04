@@ -42,7 +42,7 @@ _HAIKU_LONG_PROMPT = LongPromptRate(100_000, ModelRate(0.50, 2.50))
 # Source: https://openrouter.ai/api/v1/models
 # Last verified: 2026-03
 MODEL_PRICING: dict[str, ModelRate] = {
-    # First-party Anthropic model ids (Claude Platform on AWS, src/core/services/
+    # First-party Anthropic model ids (Claude on Amazon Bedrock or BYOK, src/core/services/
     # anthropic_llm.py). Kept alongside the OpenRouter-format keys below, which
     # BYOK requests through OpenRouter still need.
     HAIKU: _HAIKU_RATE,

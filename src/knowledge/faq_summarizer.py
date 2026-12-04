@@ -382,7 +382,7 @@ def _warn_if_provider_ignored(provider: str | None, agent_role: str, project: st
     """Log when a community's ``provider`` routing hint has no effect.
 
     ``provider`` selects among OpenRouter's upstream hosts (DeepInfra, Cerebras
-    and so on). The Claude Platform on AWS has no routing layer, so the field
+    and so on). Claude on Amazon Bedrock has no routing layer, so the field
     is silently inert here. A community that set it deliberately, to get FP8
     quantization for cost reasons for instance, should hear that it stopped
     applying rather than discover it in a bill.
@@ -395,7 +395,7 @@ def _warn_if_provider_ignored(provider: str | None, agent_role: str, project: st
     if provider:
         logger.warning(
             "faq_generation.%s.provider=%r is ignored for %s: FAQ generation runs on "
-            "the Claude Platform on AWS, which has no provider routing. Remove the "
+            "Claude on Amazon Bedrock, which has no provider routing. Remove the "
             "field from config.yaml.",
             agent_role,
             provider,

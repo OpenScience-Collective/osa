@@ -481,7 +481,7 @@ faq_generation:
   # Evaluation Agent: Scores thread quality (1000s of calls, optimized for speed/cost)
   # Model: haiku, a model class (Claude Haiku 5.5 today), the cheapest Claude model. This
   # replaced a quantized Qwen on DeepInfra, which is no longer reachable now that FAQ
-  # generation runs on the Claude Platform instead of OpenRouter. Haiku 5.5 takes no
+  # generation runs on Claude (on Amazon Bedrock) instead of OpenRouter. Haiku 5.5 takes no
   # `temperature` (it rejects any but its default), so scoring is not pinned to 0.0 as it
   # was on Haiku 4.5; the field is left out rather than set and dropped.
   evaluation_agent:

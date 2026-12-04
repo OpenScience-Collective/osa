@@ -113,7 +113,8 @@ class Settings(BaseSettings):
     bedrock_region: str = Field(
         default="us-east-2",
         description="BEDROCK_REGION: AWS region the Bedrock models are called in (default "
-        "us-east-2, Ohio). A model that names a region of its own is called there instead "
+        "us-east-2, Ohio). Claude goes out through us.anthropic.* inference profiles, so "
+        "this must be a US region while CLAUDE_BACKEND=bedrock. A model that names a region of its own is called there instead "
         "(Qwen3 Next is pinned to us-east-1)",
     )
     bedrock_max_output_tokens: int = Field(
@@ -144,7 +145,7 @@ class Settings(BaseSettings):
     # benchmark details behind the OpenRouter defaults.
     default_model: str = Field(
         default=DEFAULT_MODEL,
-        description="Default model for the Claude Platform on AWS path",
+        description="Default Claude model for platform-funded requests",
     )
     default_model_provider: str | None = Field(
         default="DeepInfra/FP8",

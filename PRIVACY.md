@@ -48,10 +48,9 @@ If you run OSA yourself, your own configuration decides the model provider, logg
    and keeps logs of the Worker's requests (request metadata such as the path, status and errors), not the text you send.
 2. **The OSA server** (`api.osc.earth`) builds the prompt, calls the model, and runs the community's tools.
 3. **The model provider.**
-   Claude models run on the Claude Platform on Amazon Web Services (AWS), Anthropic's own API billed through AWS.
-   Every community uses Claude by default.
-   If you choose GPT-6 Luna, Qwen3 Next or gpt-oss-120b in Settings, that model runs on Amazon Bedrock in US regions.
-   Both run under zero data retention agreements.
+   Every model the service pays for runs on Amazon Bedrock, Amazon Web Services' (AWS) model service, in US regions:
+   Claude, which every community uses by default, and GPT-6 Luna, Qwen3 Next or gpt-oss-120b if you choose one in Settings.
+   AWS does not store your prompts or the replies, and does not train on them.
    A provider may hold part of a prompt in memory (prompt caching), five minutes by default, so the next request is faster.
    If you enter your own key, the request goes to Anthropic or OpenRouter under your own agreement with them.
 4. **Community tools and your browser's downloads.**

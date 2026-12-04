@@ -1,10 +1,10 @@
-"""Unit tests for the Anthropic Claude Platform LLM integration.
+"""Unit tests for the Claude LLM integration (Amazon Bedrock, the retired Claude Platform, BYOK).
 
 No real API calls here: these tests assert real constructed ``ChatAnthropic``/
 ``CachingChatAnthropic`` objects and the real payload dicts produced by
 ``_get_request_payload``, never a mocked model standing in for API behavior.
 Live-endpoint behavior (thinking, tool calls, streaming against the real
-Claude Platform) is covered by tests/test_integration/test_anthropic_platform.py.
+Claude on Amazon Bedrock) is covered by tests/test_integration/test_anthropic_platform.py.
 """
 
 import inspect
