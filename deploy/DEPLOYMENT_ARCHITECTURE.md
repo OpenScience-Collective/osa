@@ -360,6 +360,8 @@ HOST=0.0.0.0
 # Security
 API_KEYS=your-backend-api-token
 
+# On the lab server these come from Infisical (osc, prod /osa/server) via
+# deploy/sync-env.sh; set them there, not in ~/osa/.env.
 # LLM Provider: Claude (and the other platform models) on Amazon Bedrock
 # (CLAUDE_BACKEND=bedrock, the default; see .env.example). OpenRouter remains
 # a supported BYOK-only alternative.
