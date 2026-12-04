@@ -843,7 +843,9 @@ class TestBudget:
         assert _extract_community_id(f"/{COMMUNITY}/overview") == COMMUNITY
 
     async def test_an_authorized_origin_runs_on_the_platform_key(self, client, monkeypatch) -> None:
-        monkeypatch.setattr(get_settings(), "anthropic_api_key", "sk-ant-platform-key")
+        # The platform pays for Claude with its Bedrock key (CLAUDE_BACKEND=bedrock).
+        monkeypatch.setattr(get_settings(), "claude_backend", "bedrock")
+        monkeypatch.setattr(get_settings(), "bedrock_api_key", "platform-bedrock-key")
         made = rig(monkeypatch)
 
         response = await post(client, headers={"Origin": ORIGIN})

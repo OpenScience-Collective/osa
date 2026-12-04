@@ -17,8 +17,12 @@ INFISICAL_PROJECT_ID="514b57f8-640c-4d58-ae32-277af5f0531c"   # osc
 INFISICAL_ENV="prod"
 INFISICAL_PATH="/osa/server"
 # Keys the production deployment depends on; an export missing any of them
-# is rejected and the existing .env is kept
-REQUIRED_KEYS="API_KEYS ANTHROPIC_API_KEY ANTHROPIC_BASE_URL ANTHROPIC_WORKSPACE_ID"
+# is rejected and the existing .env is kept. AWS_BEARER_TOKEN_BEDROCK pays for
+# every platform-funded model, Claude included (CLAUDE_BACKEND=bedrock, ADR
+# 0018). The retired Claude Platform keys (ANTHROPIC_API_KEY, _BASE_URL,
+# _WORKSPACE_ID) are not required; add them back here if CLAUDE_BACKEND is ever
+# set to claude_platform_aws.
+REQUIRED_KEYS="API_KEYS AWS_BEARER_TOKEN_BEDROCK"
 
 IDENTITY_FILE="${INFISICAL_IDENTITY_FILE:-${HOME}/.config/infisical/hedtools-identity.env}"
 INFISICAL_BIN="${INFISICAL_BIN:-$(command -v infisical || echo "${HOME}/.local/bin/infisical")}"

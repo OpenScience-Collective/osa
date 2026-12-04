@@ -35,7 +35,7 @@ from typing import Any, Literal, get_args
 # A class that is not offered (OFFERED_MODELS) is refused like any unknown model until its
 # facts are filled in and it is added there.
 MODEL_CLASSES: dict[str, str] = {
-    # Anthropic, from the Claude Platform on AWS (or a BYOK key).
+    # Anthropic, from Amazon Bedrock (CLAUDE_BACKEND, or a BYOK key from api.anthropic.com).
     "haiku": "claude-haiku-5-5",
     "sonnet": "claude-sonnet-5-5",
     "opus": "claude-opus-5-5",
@@ -93,10 +93,28 @@ def _claude_dotted(model_id: str) -> str:
     return re.sub(r"(\d)-(\d)", r"\1.\2", model_id)
 
 
-# The platforms a model can be reached on: the Claude Platform on AWS ("anthropic"),
-# Amazon Bedrock and OpenRouter. The one spelling every module uses, for a request's
-# provider and for the reasoning levels that differ between platforms.
+# The platforms a model can be reached on: Anthropic's Messages API ("anthropic"; for
+# platform-funded requests that is Claude on Amazon Bedrock, or the retired Claude
+# Platform on AWS, see CLAUDE_BACKEND in src/api/config.py), the Bedrock Converse API
+# for the non-Claude models ("bedrock"), and OpenRouter. The one spelling every module
+# uses, for a request's provider and for the reasoning levels that differ between
+# platforms.
 ProviderName = Literal["anthropic", "bedrock", "openrouter"]
+
+# Platform-funded Claude runs on Amazon Bedrock through the US cross-region inference
+# profiles: the account's service control policy denies the ``global.`` profiles, and a
+# bare ``anthropic.`` id is refused for on-demand throughput (both measured 2026-12-03).
+CLAUDE_BEDROCK_PROFILE_PREFIX = "us.anthropic."
+
+
+def claude_bedrock_model_id(model: str) -> str:
+    """The Amazon Bedrock inference profile a first-party Claude id is called through.
+
+    ``claude-haiku-5-5`` is ``us.anthropic.claude-haiku-5-5``. Bedrock answers with the
+    first-party id in the response's ``model`` field, so costs and metrics stay keyed on it.
+    """
+    return f"{CLAUDE_BEDROCK_PROFILE_PREFIX}{model}"
+
 
 # What langchain-aws writes to ``response_metadata["model_provider"]`` on a message
 # a Bedrock model produced. A conversation can switch models between requests, and

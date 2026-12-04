@@ -120,6 +120,9 @@ def _force_platform_keys(monkeypatch, *, anthropic=None, openrouter=None):
     var from os.environ does not stop it from being read from .env.
     """
     settings = get_settings()
+    # The retired Claude Platform on AWS backend, where the Anthropic key alone pays for
+    # Claude; tests/test_api/test_claude_backend_routing.py covers the Bedrock default.
+    monkeypatch.setattr(settings, "claude_backend", "claude_platform_aws")
     monkeypatch.setattr(settings, "anthropic_api_key", anthropic)
     monkeypatch.setattr(settings, "openrouter_api_key", openrouter)
 

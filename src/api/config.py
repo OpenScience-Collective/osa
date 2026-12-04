@@ -3,6 +3,7 @@
 import logging
 import os
 from functools import lru_cache
+from typing import Literal
 
 from dotenv import dotenv_values
 from pydantic import AliasChoices, Field, field_validator, model_validator
@@ -75,9 +76,19 @@ class Settings(BaseSettings):
     # LLM Provider Settings (server defaults, can be overridden by BYOK)
     openrouter_api_key: str | None = Field(default=None, description="OpenRouter API key")
     openai_api_key: str | None = Field(default=None, description="OpenAI API key")
+    claude_backend: Literal["bedrock", "claude_platform_aws"] = Field(
+        default="bedrock",
+        description="CLAUDE_BACKEND: where platform-funded Claude requests run. 'bedrock' "
+        "(the default) calls Claude on Amazon Bedrock with AWS_BEARER_TOKEN_BEDROCK; "
+        "'claude_platform_aws' is the retired Claude Platform on AWS path "
+        "(ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, ANTHROPIC_WORKSPACE_ID), kept selectable "
+        "but unused. A caller's own Anthropic key and a community's own key always go to "
+        "api.anthropic.com, whichever is set.",
+    )
     anthropic_api_key: str | None = Field(
         default=None,
-        description="ANTHROPIC_API_KEY: server-mode key for the Claude Platform on AWS",
+        description="ANTHROPIC_API_KEY: server-mode key for the Claude Platform on AWS, "
+        "read only when CLAUDE_BACKEND=claude_platform_aws (retired)",
     )
     anthropic_base_url: str | None = Field(
         default=None,
@@ -95,13 +106,15 @@ class Settings(BaseSettings):
         default=None,
         validation_alias=AliasChoices("bedrock_api_key", "aws_bearer_token_bedrock"),
         description="AWS_BEARER_TOKEN_BEDROCK: Amazon Bedrock API key that pays for the "
-        "non-Anthropic models (GPT-6 Luna, Qwen3 Next, gpt-oss-120b) on the platform",
+        "platform's models on Bedrock: the OpenAI and Qwen models always, and Claude when "
+        "CLAUDE_BACKEND=bedrock (the default)",
     )
 
     bedrock_region: str = Field(
         default="us-east-2",
         description="BEDROCK_REGION: AWS region the Bedrock models are called in (default "
-        "us-east-2, Ohio). A model that names a region of its own is called there instead "
+        "us-east-2, Ohio). Claude goes out through us.anthropic.* inference profiles, so "
+        "this must be a US region while CLAUDE_BACKEND=bedrock. A model that names a region of its own is called there instead "
         "(Qwen3 Next is pinned to us-east-1)",
     )
     bedrock_max_output_tokens: int = Field(
@@ -111,7 +124,8 @@ class Settings(BaseSettings):
     )
     anthropic_max_output_tokens: int = Field(
         default=8000,
-        description="Default max_tokens for Anthropic Claude Platform requests",
+        description="Default max_tokens for Claude requests (Bedrock, the Claude Platform "
+        "on AWS, or a caller's own Anthropic key)",
     )
     anthropic_cache_ttl: str = Field(
         default="5m",
@@ -119,8 +133,8 @@ class Settings(BaseSettings):
     )
 
     # Model Configuration
-    # Phase 2 (issue #362) routes platform/community requests to the Claude
-    # Platform on AWS by default: default_model/test_model are first-party
+    # Platform/community requests run Claude by default (on Amazon Bedrock, or the
+    # retired Claude Platform on AWS; see claude_backend): default_model/test_model are first-party
     # Anthropic ids (src.core.services.anthropic_models.OFFERED_MODELS), not
     # OpenRouter's creator/model-name format. default_model_provider and
     # test_model_provider are OpenRouter-only routing hints (see
@@ -131,7 +145,7 @@ class Settings(BaseSettings):
     # benchmark details behind the OpenRouter defaults.
     default_model: str = Field(
         default=DEFAULT_MODEL,
-        description="Default model for the Claude Platform on AWS path",
+        description="Default Claude model for platform-funded requests",
     )
     default_model_provider: str | None = Field(
         default="DeepInfra/FP8",
@@ -242,6 +256,25 @@ class Settings(BaseSettings):
                 "anthropic-workspace-id header"
             )
         return self
+
+    @property
+    def platform_claude_key_var(self) -> str:
+        """The environment variable holding the key that pays for platform-funded Claude."""
+        if self.claude_backend == "bedrock":
+            return "AWS_BEARER_TOKEN_BEDROCK"
+        return "ANTHROPIC_API_KEY"
+
+    @property
+    def serves_platform_claude(self) -> bool:
+        """Whether the platform can pay for Claude itself, on the backend CLAUDE_BACKEND names.
+
+        This is what makes a request with no caller key resolve to the Anthropic
+        provider (``_platform_choice`` in ``src.api.routers.community``); the models
+        served from Bedrock are reached only from there.
+        """
+        if self.claude_backend == "bedrock":
+            return bool(self.bedrock_api_key)
+        return bool(self.anthropic_api_key)
 
     def parse_admin_keys(self) -> set[str]:
         """Parse API_KEYS into a set of valid admin keys.

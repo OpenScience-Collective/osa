@@ -1,4 +1,4 @@
-"""Integration tests against the real Claude Platform on AWS endpoint.
+"""Integration tests against Claude in server mode (Amazon Bedrock by default, CLAUDE_BACKEND).
 
 These tests make real, paid API calls through create_anthropic_llm()'s
 server mode. Keep prompts tiny so a run costs cents.
@@ -22,15 +22,15 @@ from langchain_core.tools import tool
 
 from src.api.config import get_settings
 from src.core.services.anthropic_llm import OFFERED_MODELS, create_anthropic_llm
-from src.core.services.anthropic_models import HAIKU
+from src.core.services.anthropic_models import BEDROCK_MODELS, HAIKU
 from tests.helpers.images import BAR_FIXTURES, bar_chart_png, tallest_and_shortest
 
 pytestmark = [
     pytest.mark.integration,
     pytest.mark.llm,
     pytest.mark.skipif(
-        not get_settings().anthropic_api_key,
-        reason="ANTHROPIC_API_KEY is not configured (server mode requires it)",
+        not get_settings().serves_platform_claude,
+        reason="The platform cannot pay for Claude: the key CLAUDE_BACKEND needs is not set",
     ),
 ]
 
@@ -222,7 +222,8 @@ class TestToolResultImages:
     request can settle the other half, which is that the endpoint accepts that
     payload and the model looks at the picture.
 
-    Run against every offered model rather than the default one. The design
+    Run against every offered Claude model rather than the default one (the Bedrock
+    Converse models are built by ``create_bedrock_llm``, not this factory). The design
     note's premise is that plots reach "the model", and a widget lets the
     person pick; a result that held only for one model would not support that,
     and driving the list means a third offered model cannot quietly skip it.
@@ -243,7 +244,7 @@ class TestToolResultImages:
     def _report_bars(self, model: str, heights: list[float]) -> dict:
         """One browser tool round trip, with the figure on the tool result.
 
-        The answer comes back as the arguments of a forced ``report_bars`` call
+        The answer comes back as the arguments of a ``report_bars`` call
         rather than as text, and the prompt states how many bars there are.
         Stating the count leaks nothing, since which bar is tallest lives only
         in the picture, and it removes the one thing the live runs kept failing
@@ -259,9 +260,13 @@ class TestToolResultImages:
         answer, because the first digit in the reply belongs to the list and
         not to a bar. A prompt asking for a format is a request; a tool schema
         is a structure.
+
+        The call is asked for, not forced: Claude Sonnet 5.5 on Amazon Bedrock answers a
+        ``tool_choice`` of type "tool" or "any" with a 400 ("not supported for this
+        model", measured 2026-12-03).
         """
         llm = create_anthropic_llm(model=model, thinking=None, max_tokens=256)
-        bound = llm.bind_tools([execute_code, report_bars], tool_choice="report_bars")
+        bound = llm.bind_tools([execute_code, report_bars])
 
         call_id = f"toolu_{uuid.uuid4().hex[:24]}"
         tool_content: list[dict] = [
@@ -278,7 +283,8 @@ class TestToolResultImages:
                 content=(
                     "Run the code, then look at the bar chart it produced. It has "
                     f"exactly {len(heights)} bars, numbered 1 to {len(heights)} from "
-                    "the left. Report which one is tallest and which one is shortest."
+                    "the left. Report which one is tallest and which one is shortest "
+                    "by calling report_bars."
                 )
             ),
             AIMessage(
@@ -304,7 +310,7 @@ class TestToolResultImages:
         return reports[0]["args"]
 
     @pytest.mark.parametrize("fixture", sorted(BAR_FIXTURES))
-    @pytest.mark.parametrize("model", sorted(OFFERED_MODELS))
+    @pytest.mark.parametrize("model", sorted(m for m in OFFERED_MODELS if m not in BEDROCK_MODELS))
     def test_model_reads_the_figure_returned_on_a_tool_message(
         self, model: str, fixture: str
     ) -> None:
