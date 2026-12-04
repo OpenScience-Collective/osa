@@ -15,7 +15,8 @@ If you run OSA yourself, your own configuration decides the model provider, logg
   after that it cannot be continued, and it is removed at the next new chat in that community or on a restart.
 - The models run on Amazon Bedrock, which does not store your prompts or the replies once it has answered,
   apart from a short in-memory prompt cache, and does not train on them.
-  OSA does not turn on Bedrock's own request logging.
+  Bedrock's own request logging is off, except for short periods when it is needed to debug a problem
+  (see [Debugging logs](#what-is-stored)).
 - Usage metrics record how each request was served (model, token counts, cost, timing, tool names, conversation id),
   never what was asked or answered.
   With "Share usage data" off in the Privacy choices dialog, a request's row keeps only the counts, costs and timing:
@@ -104,6 +105,14 @@ A line about a failure can also hold what failed:
 the search words a lookup was running, the address of a page being read (the page you shared),
 and the error text a provider returned.
 Logs are kept on the server's disk.
+
+**Debugging logs, off by default.**
+Amazon Bedrock can log each request it serves, prompt and reply included, to OSA's own AWS account.
+This is off.
+When a problem can only be diagnosed from the requests themselves, the maintainers may turn it on for a limited period,
+only as long as the debugging needs.
+When it is done, logging is turned off again and the logs are deleted.
+They are read only by the OSA maintainers, only to fix that problem, and are never used for anything else.
 
 ## What stays in your browser
 
