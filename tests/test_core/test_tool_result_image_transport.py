@@ -55,8 +55,13 @@ IMAGE_BLOCK_SPELLINGS: dict[str, dict] = {
 
 
 def _settings() -> Settings:
-    """Anthropic settings fixed in the test, never read from the worktree .env."""
+    """Anthropic settings fixed in the test, never read from the worktree .env.
+
+    The default backend, Claude on Amazon Bedrock, whose payload is the first-party one.
+    """
     return Settings(
+        claude_backend="bedrock",
+        bedrock_api_key="test-bedrock-key",
         anthropic_api_key="test-server-key",
         anthropic_base_url="https://aws-anthropic.example.test",
         anthropic_workspace_id="wrkspc_test123",
@@ -168,11 +173,13 @@ def test_a_failed_execution_is_marked_as_an_error() -> None:
 def test_no_cache_marker_lands_inside_the_tool_result() -> None:
     """The caching wrapper and the tool result do not collide.
 
-    A forward guard, deliberately. On the first-party Anthropic transport this
-    repository uses, langchain-anthropic puts ``cache_control`` in the top-level
+    A forward guard, deliberately. On the Anthropic transport this repository uses
+    (first-party, or Claude on Amazon Bedrock with the same payload; see
+    ``BedrockChatAnthropic``), langchain-anthropic puts ``cache_control`` in the top-level
     request parameter and never on a message content block; block-level
-    placement is the Bedrock and Vertex path, which this repository does not
-    take. So the invariant holds today for a reason outside the tool-result code
+    placement is what langchain-anthropic does for a model whose ``_llm_type`` is
+    not ``"anthropic-chat"`` (its own Bedrock and Vertex classes), which this
+    repository does not use. So the invariant holds today for a reason outside the tool-result code
     and this test cannot currently fail.
 
     It is worth keeping because both halves of that reason are changeable: the

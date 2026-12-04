@@ -2845,7 +2845,8 @@ class CommunityConfig(BaseModel):
           (``_select_model`` answers 400), but an OpenRouter-funded request for the
           same community silently falls back to a hardcoded default model.
         - A bare id that resolves to a Bedrock model. It runs from Bedrock only on a
-          deployment with both ``AWS_BEARER_TOKEN_BEDROCK`` and ``ANTHROPIC_API_KEY``;
+          deployment that pays for Claude itself (``Settings.serves_platform_claude``:
+          ``AWS_BEARER_TOKEN_BEDROCK`` by default) and has ``AWS_BEARER_TOKEN_BEDROCK``;
           the warning says what happens elsewhere.
         - A creator/model-name slug that is an offered model's OpenRouter slug
           (``openai/gpt-oss-120b``) but not an alias ``normalize_model`` resolves. The
@@ -2881,11 +2882,12 @@ class CommunityConfig(BaseModel):
         if resolved in BEDROCK_MODELS:
             warnings.warn(
                 f"default_model={self.default_model!r} is served from Amazon Bedrock, which "
-                "needs both AWS_BEARER_TOKEN_BEDROCK and ANTHROPIC_API_KEY on the "
-                "deployment. A request that names no model runs the deployment's Claude "
-                "default instead when ANTHROPIC_API_KEY is set but the Bedrock key is not "
-                "(an error is logged with this community's id). With no ANTHROPIC_API_KEY "
-                "it goes to OpenRouter whatever the Bedrock key: the model runs there under "
+                "needs AWS_BEARER_TOKEN_BEDROCK on the deployment (and ANTHROPIC_API_KEY "
+                "too with the retired CLAUDE_BACKEND=claude_platform_aws). On that backend "
+                "a request that names no model runs the deployment's Claude default instead "
+                "when ANTHROPIC_API_KEY is set but the Bedrock key is not (an error is "
+                "logged with this community's id). When the deployment cannot pay for "
+                "Claude it goes to OpenRouter whatever the Bedrock key: the model runs there under "
                 "its OpenRouter slug on OPENROUTER_API_KEY, or the request fails with "
                 "HTTP 500 when that is missing too. A caller's own Anthropic key with no "
                 "model named (the CLI, for one) also runs the Claude default, and a "

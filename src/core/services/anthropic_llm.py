@@ -1,9 +1,21 @@
-"""Anthropic Claude LLM integration for the Claude Platform on AWS.
+"""Anthropic Claude LLM integration: Claude on Amazon Bedrock, or a caller's own key.
 
-This module targets the Claude Platform on AWS: an Anthropic-operated
-Messages API billed through AWS Marketplace, NOT Amazon Bedrock. Server-mode
-requests read three environment variables here through
-:class:`~src.api.config.Settings`:
+Server-mode (platform-funded) requests run where ``CLAUDE_BACKEND`` says
+(:attr:`~src.api.config.Settings.claude_backend`):
+
+- ``bedrock`` (the default, issue #776): Claude on Amazon Bedrock, through the
+  Anthropic SDK's ``AnthropicBedrock`` client and the platform's Bedrock API key
+  (``AWS_BEARER_TOKEN_BEDROCK``). Bedrock speaks the Anthropic Messages API for
+  Claude, so native citations (``search_result`` blocks), prompt caching, adaptive
+  thinking with ``output_config.effort``, tools and streaming all behave as they did
+  (measured 2026-12-03). See :class:`BedrockChatAnthropic`.
+- ``claude_platform_aws``: the retired Claude Platform on AWS path, described below.
+  Kept selectable, not used. Its zero data retention request was not approved, which is
+  why platform traffic moved to Bedrock.
+
+The Claude Platform on AWS is an Anthropic-operated Messages API billed through AWS
+Marketplace, NOT Amazon Bedrock. On that backend server-mode requests read three
+environment variables through :class:`~src.api.config.Settings`:
 
     ANTHROPIC_API_KEY       long-lived key from AWS Console -> Claude Platform
     ANTHROPIC_BASE_URL      the AWS-hosted Messages API endpoint
@@ -28,12 +40,14 @@ is the default path for platform/community-funded requests.
 """
 
 import logging
+from functools import cached_property
 from typing import Any
 
+import anthropic
 from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
-from pydantic import ConfigDict, field_validator
+from pydantic import ConfigDict, Field, SecretStr, field_validator
 
 from src.api.config import Settings, get_settings
 from src.core.services.anthropic_endpoints import FIRST_PARTY_BASE_URL
@@ -50,6 +64,7 @@ from src.core.services.anthropic_models import (
     OFFERED_MODELS,  # noqa: F401
     SAMPLING_MODELS,
     THINKING_OFF,
+    claude_bedrock_model_id,
     effective_reasoning_effort,
     is_bedrock_model,
     normalize_model,
@@ -190,15 +205,17 @@ def create_anthropic_llm(
     settings: Settings | None = None,
     reasoning_effort: str | None = None,
 ) -> BaseChatModel:
-    """Create a Claude LLM instance for the Claude Platform on AWS.
+    """Create a Claude LLM instance: on Amazon Bedrock (server mode) or a caller's key.
 
     Args:
         model: Model identifier or class name (default: the ``haiku`` class). Accepts
             the ids a class used to be and OpenRouter-style ids via ``MODEL_ALIASES``.
         api_key: BYOK Anthropic API key. When provided, requests go to the
             first-party API (api.anthropic.com) and no workspace header is
-            sent. When None (server mode), the key, base URL, and workspace
-            id are read from ``settings``.
+            sent. When None (server mode), the request runs on the backend
+            ``settings.claude_backend`` names: Claude on Amazon Bedrock with
+            ``settings.bedrock_api_key`` (the default), or the retired Claude
+            Platform on AWS with the key, base URL, and workspace id from ``settings``.
         temperature: Sampling temperature. Only forwarded for models that
             still accept sampling params (``SAMPLING_MODELS``) and only when
             thinking is off; ignored otherwise. No offered Claude model takes one.
@@ -210,8 +227,9 @@ def create_anthropic_llm(
             (``THINKING_OFF``: ``{"type": "between_tools"}`` on Sonnet 5.5,
             ``{"type": "disabled"}`` on Haiku 5.5); pass a dict to fully control it.
             The accepted shape depends on the model (see :func:`_validate_thinking`).
-        enable_caching: Return a :class:`CachingChatAnthropic` that applies
-            prompt-cache breakpoints (default True).
+        enable_caching: Return a model that applies prompt-cache breakpoints
+            (:class:`CachingChatAnthropic`, or :class:`CachingBedrockChatAnthropic` on
+            Bedrock; default True).
         cache_ttl: Prompt-cache lifetime, "5m" or "1h". Defaults to
             ``settings.anthropic_cache_ttl``.
         timeout: Per-request timeout in seconds.
@@ -226,16 +244,19 @@ def create_anthropic_llm(
             thinking this implies.
 
     Returns:
-        A :class:`CachingChatAnthropic` (default) or plain ``ChatAnthropic``
-        instance configured for the Claude Messages API.
+        A ``ChatAnthropic`` configured for the Claude Messages API: in server mode on
+        Bedrock a :class:`BedrockChatAnthropic` (caching: :class:`CachingBedrockChatAnthropic`),
+        otherwise a plain ``ChatAnthropic`` (caching: :class:`CachingChatAnthropic`).
 
     Raises:
         ValueError: If the model is not offered, is served from Amazon Bedrock
             rather than by Anthropic (see ``create_bedrock_llm``), the cache
             TTL is not supported, or the thinking configuration is not valid
             for the model.
-        RuntimeError: If server mode is used without ANTHROPIC_API_KEY set,
-            or if ANTHROPIC_BASE_URL is set without ANTHROPIC_WORKSPACE_ID.
+        RuntimeError: If server mode is used without the backend's key
+            (AWS_BEARER_TOKEN_BEDROCK on Bedrock, ANTHROPIC_API_KEY on the Claude
+            Platform on AWS), or on the latter if ANTHROPIC_BASE_URL is set without
+            ANTHROPIC_WORKSPACE_ID.
     """
     resolved_settings = settings or get_settings()
     resolved_model = normalize_model(model)
@@ -305,6 +326,7 @@ def create_anthropic_llm(
     )
 
     kwargs: dict[str, Any] = {}
+    on_bedrock = False
     if api_key:
         # BYOK: first-party endpoint, no workspace header. The base URL must
         # be pinned explicitly here: ChatAnthropic otherwise falls back to
@@ -313,6 +335,15 @@ def create_anthropic_llm(
         # without the workspace header.
         kwargs["api_key"] = api_key
         kwargs["base_url"] = FIRST_PARTY_BASE_URL
+    elif resolved_settings.claude_backend == "bedrock":
+        if not resolved_settings.bedrock_api_key:
+            raise RuntimeError(
+                "AWS_BEARER_TOKEN_BEDROCK is not set (server mode runs Claude on Amazon "
+                "Bedrock, CLAUDE_BACKEND=bedrock)"
+            )
+        on_bedrock = True
+        kwargs["bedrock_api_key"] = resolved_settings.bedrock_api_key
+        kwargs["bedrock_region"] = resolved_settings.bedrock_region
     else:
         server_key = resolved_settings.anthropic_api_key
         if not server_key:
@@ -374,6 +405,10 @@ def create_anthropic_llm(
         **kwargs,
     }
 
+    if on_bedrock:
+        if enable_caching:
+            return CachingBedrockChatAnthropic(cache_ttl=resolved_ttl, **common_kwargs)
+        return BedrockChatAnthropic(**common_kwargs)
     if enable_caching:
         return CachingChatAnthropic(cache_ttl=resolved_ttl, **common_kwargs)
     return ChatAnthropic(**common_kwargs)
@@ -534,3 +569,66 @@ class CachingChatAnthropic(ChatAnthropic):
             ):
                 return True
         return False
+
+
+class BedrockChatAnthropic(ChatAnthropic):
+    """``ChatAnthropic`` that sends its requests to Claude on Amazon Bedrock.
+
+    Bedrock serves Claude through the Anthropic Messages API (InvokeModel with an
+    Anthropic request body), and the Anthropic SDK's ``AnthropicBedrock`` clients speak
+    it with a Bedrock API key as a bearer token, so everything ``ChatAnthropic`` builds
+    (messages, tools, thinking, ``output_config``, cache breakpoints, streaming) goes
+    through unchanged. Only the model differs from a first-party request: it is named by
+    its Bedrock inference profile (``claude_bedrock_model_id``). ``model`` stays the
+    first-party id, which is what costs, metrics and the model tables are keyed on, and
+    Bedrock reports that id back on the response.
+
+    ``_llm_type`` is deliberately left as ``"anthropic-chat"``. Any other value makes
+    ``ChatAnthropic`` move a ``cache_control`` argument from the top-level parameter onto
+    the last content block, which is the tool_result a figure travels on (see
+    tests/test_core/test_tool_result_image_transport.py). Bedrock accepts the top-level
+    parameter and caches with it (measured 2026-12-03), so the request stays the
+    first-party one.
+    """
+
+    bedrock_api_key: SecretStr = Field(repr=False)
+    """The platform's Bedrock API key (AWS_BEARER_TOKEN_BEDROCK)."""
+
+    bedrock_region: str
+    """AWS region the requests are sent to."""
+
+    def _bedrock_client_params(self) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "api_key": self.bedrock_api_key.get_secret_value(),
+            "aws_region": self.bedrock_region,
+            "max_retries": self.max_retries,
+        }
+        # As in ChatAnthropic: a value <= 0 means "not set", and None means "no timeout".
+        if self.default_request_timeout is None or self.default_request_timeout > 0:
+            params["timeout"] = self.default_request_timeout
+        if self.default_headers:
+            params["default_headers"] = dict(self.default_headers)
+        return params
+
+    @cached_property
+    def _client(self) -> anthropic.AnthropicBedrock:  # ty: ignore[incompatible-attribute-override]
+        return anthropic.AnthropicBedrock(**self._bedrock_client_params())
+
+    @cached_property
+    def _async_client(self) -> anthropic.AsyncAnthropicBedrock:  # ty: ignore[incompatible-attribute-override]
+        return anthropic.AsyncAnthropicBedrock(**self._bedrock_client_params())
+
+    def _get_request_payload(
+        self,
+        input_: Any,
+        *,
+        stop: list[str] | None = None,
+        **kwargs: Any,
+    ) -> dict:
+        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+        payload["model"] = claude_bedrock_model_id(self.model)
+        return payload
+
+
+class CachingBedrockChatAnthropic(CachingChatAnthropic, BedrockChatAnthropic):
+    """:class:`CachingChatAnthropic`'s cache breakpoints, sent to Claude on Amazon Bedrock."""

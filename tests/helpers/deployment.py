@@ -29,13 +29,20 @@ def set_platform_keys(
     anthropic: str | None = "platform-anthropic-key",
     openrouter: str | None = None,
     bedrock: str | None = "bedrock-key",
+    claude_backend: str = "claude_platform_aws",
 ) -> None:
     """Give the cached Settings these platform keys, and no community its own.
 
     Every registered community is left to the platform's keys, whatever env vars its
     config names, so a request to it resolves the way an unkeyed browser's does.
+
+    The backend defaults to the retired Claude Platform on AWS, where the Anthropic key
+    alone pays for Claude, so the three keys in ``DEPLOYMENTS`` stay independent. Pass
+    ``claude_backend="bedrock"`` (the production default) to have the Bedrock key pay
+    for Claude as well.
     """
     settings = get_settings()
+    monkeypatch.setattr(settings, "claude_backend", claude_backend)
     monkeypatch.setattr(settings, "anthropic_api_key", anthropic)
     monkeypatch.setattr(settings, "openrouter_api_key", openrouter)
     monkeypatch.setattr(settings, "bedrock_api_key", bedrock)

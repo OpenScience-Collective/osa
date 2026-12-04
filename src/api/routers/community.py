@@ -1394,16 +1394,17 @@ class ProviderChoice:
     """Resolved LLM provider, API key, and key source for a request.
 
     Attributes:
-        provider: Which LLM backend to build: "anthropic" (Claude, on the
-            Claude Platform on AWS), "bedrock" (GPT-6 Luna, Qwen3 Next and
-            gpt-oss-120b, on Amazon Bedrock), or "openrouter".
+        provider: Which LLM backend to build: "anthropic" (Claude, through the
+            Anthropic Messages API: on Amazon Bedrock when platform-funded, see
+            Settings.claude_backend), "bedrock" (the OpenAI and Qwen models, through
+            the Bedrock Converse API), or "openrouter".
         api_key: The key to use, or None to let the provider layer read its
             own server-mode credentials from Settings (only possible for
             "anthropic" and "bedrock": create_anthropic_llm's server mode reads
-            ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL / ANTHROPIC_WORKSPACE_ID
-            itself, which is required to hit the Claude Platform on AWS
-            endpoint rather than the first-party api.anthropic.com, and
-            create_bedrock_llm reads AWS_BEARER_TOKEN_BEDROCK).
+            the credentials of the backend CLAUDE_BACKEND names, Bedrock's
+            AWS_BEARER_TOKEN_BEDROCK by default, rather than sending the request to
+            the first-party api.anthropic.com, and create_bedrock_llm reads
+            AWS_BEARER_TOKEN_BEDROCK).
         key_source: "byok", "community", or "platform".
     """
 
@@ -1468,13 +1469,13 @@ class ProviderChoice:
 
 
 def _platform_choice(settings: Settings, community_id: str, *, log: bool = True) -> ProviderChoice:
-    """Fall back to the platform's own key, preferring Anthropic.
+    """Fall back to the platform's own key, preferring Claude.
 
-    Phase 2 flips platform-key routing to the Claude Platform on AWS: when
-    no BYOK or community key applies, an authorized request uses the
-    platform's Anthropic key (server mode, api_key=None so the provider
-    layer reads the AWS endpoint/workspace from Settings). OpenRouter is a
-    fallback only for deployments that have not configured an Anthropic key.
+    When no BYOK or community key applies, an authorized request runs Claude on
+    the platform's account (server mode, api_key=None so the provider layer reads
+    the credentials of the backend Settings.claude_backend names: Amazon Bedrock by
+    default, issue #776). OpenRouter is a fallback only for deployments that cannot
+    pay for Claude themselves (``Settings.serves_platform_claude``).
 
     Args:
         settings: Server settings, for the platform's keys.
@@ -1485,41 +1486,44 @@ def _platform_choice(settings: Settings, community_id: str, *, log: bool = True)
     Raises:
         HTTPException(500): If neither platform key is configured.
     """
-    if settings.anthropic_api_key:
+    if settings.serves_platform_claude:
         return ProviderChoice(provider="anthropic", api_key=None, key_source="platform")
+    key_var = settings.platform_claude_key_var
     if settings.openrouter_api_key:
-        # Falling back this far means ANTHROPIC_API_KEY is unset or empty, so
-        # the migration this epic exists for is silently not in effect for
-        # this deployment. A DEBUG-level default would leave that invisible;
-        # a dedicated `platform_provider` setting was considered instead but
-        # rejected -- inferring from key presence plus a loud warning is
-        # enough for now, and a provider toggle would reintroduce the
-        # configuration ambiguity this epic is removing.
+        # Falling back this far means the Claude backend's key is unset or empty, so
+        # platform-funded requests silently leave Claude's backend for OpenRouter. A
+        # DEBUG-level default would leave that invisible.
         if log:
             logger.warning(
-                "ANTHROPIC_API_KEY is not configured; platform-funded requests are "
-                "falling back to OpenRouter and are NOT running on the Claude "
-                "Platform on AWS. Set ANTHROPIC_API_KEY to fix this.",
+                "%s is not configured; platform-funded requests are falling back to "
+                "OpenRouter and are NOT running Claude on the platform's own account "
+                "(CLAUDE_BACKEND=%s). Set %s to fix this.",
+                key_var,
+                settings.claude_backend,
+                key_var,
                 extra={"provider": "openrouter", "key_source": "platform"},
             )
         return ProviderChoice(
             provider="openrouter", api_key=settings.openrouter_api_key, key_source="platform"
         )
     # Every platform-funded request to this community fails from here, and the caller
-    # only sees a 500: the log is where an operator learns why. A Bedrock key alone does
-    # not help, since a Bedrock model is only ever reached from the Anthropic provider.
+    # only sees a 500: the log is where an operator learns why. On the retired Claude
+    # Platform backend a Bedrock key alone does not help, since a Bedrock model is only
+    # ever reached from the Anthropic provider.
     if log:
         logger.error(
-            "No platform API key is configured for community %s: ANTHROPIC_API_KEY and "
+            "No platform API key is configured for community %s: %s and "
             "OPENROUTER_API_KEY are both unset, so platform-funded requests fail with "
             "HTTP 500.%s",
             community_id,
-            " AWS_BEARER_TOKEN_BEDROCK is set but serves nothing without ANTHROPIC_API_KEY."
+            key_var,
+            f" AWS_BEARER_TOKEN_BEDROCK is set but serves nothing without {key_var}."
             if settings.bedrock_api_key
             else "",
             extra={
                 "community_id": community_id,
-                "anthropic_key_configured": False,
+                "claude_backend": settings.claude_backend,
+                "claude_key_configured": False,
                 "openrouter_key_configured": False,
                 "bedrock_key_configured": bool(settings.bedrock_api_key),
             },
@@ -1746,7 +1750,7 @@ def _select_model(
     is ignored here: it is OpenRouter-only routing.
 
     **OpenRouter** (reached via BYOK, a community's own funded OpenRouter key, or
-    the platform's when it has no ``ANTHROPIC_API_KEY``, see ``_resolve_provider``
+    the platform's when it cannot pay for Claude, see ``_resolve_provider``
     and ``_platform_choice``): a custom model requires
     BYOK, otherwise the community or platform default (and its
     provider-routing hint) is used.
@@ -1900,7 +1904,7 @@ def _funded_provider(settings: Settings, config: CommunityConfig | None) -> Prov
     community = _community_key(config)
     if community is not None and community.key:
         return community.provider
-    if settings.anthropic_api_key:
+    if settings.serves_platform_claude:
         return "anthropic"
     if settings.openrouter_api_key:
         return "openrouter"
@@ -2009,7 +2013,8 @@ def log_unserved_bedrock_defaults(settings: Settings | None = None) -> list[str]
     One record per community, at ERROR when requests run Claude or fail, and WARNING
     when they run the model through OpenRouter (which works, and is warned about on
     every such request too). Every record names the keys that serve the model from
-    Bedrock: ``AWS_BEARER_TOKEN_BEDROCK`` and ``ANTHROPIC_API_KEY``, or for a community
+    Bedrock: ``AWS_BEARER_TOKEN_BEDROCK`` (and on the retired Claude Platform backend
+    ``ANTHROPIC_API_KEY`` too, ``Settings.platform_claude_key_var``), or for a community
     that funds itself with a key of its own (``anthropic_api_key_env_var`` or
     ``openrouter_api_key_env_var``, set), the one it needs instead. Each community is
     judged on the key its requests use, the same one ``_resolve_provider`` picks.
@@ -2034,7 +2039,11 @@ def log_unserved_bedrock_defaults(settings: Settings | None = None) -> list[str]
         own = own if own is not None and own.key else None
         if own is None:
             subject = "every platform-funded request"
-            needs = "It needs both AWS_BEARER_TOKEN_BEDROCK and ANTHROPIC_API_KEY."
+            needs = (
+                "It needs AWS_BEARER_TOKEN_BEDROCK."
+                if settings.platform_claude_key_var == "AWS_BEARER_TOKEN_BEDROCK"
+                else f"It needs both AWS_BEARER_TOKEN_BEDROCK and {settings.platform_claude_key_var}."
+            )
         else:
             subject = f"every request funded by its own key ({own.env_var})"
             needs = (
@@ -2051,7 +2060,7 @@ def log_unserved_bedrock_defaults(settings: Settings | None = None) -> list[str]
         elif outcome == "openrouter":
             level = logging.WARNING
             because = (
-                "ANTHROPIC_API_KEY is unset, so platform-funded requests"
+                f"{settings.platform_claude_key_var} is unset, so platform-funded requests"
                 if own is None
                 else f"{own.env_var} is an OpenRouter key, so its requests"
             )
@@ -2062,8 +2071,8 @@ def log_unserved_bedrock_defaults(settings: Settings | None = None) -> list[str]
         else:
             level = logging.ERROR
             consequence = (
-                "no platform key is set (ANTHROPIC_API_KEY, OPENROUTER_API_KEY), so every "
-                "platform-funded request fails with HTTP 500"
+                f"no platform key is set ({settings.platform_claude_key_var}, "
+                "OPENROUTER_API_KEY), so every platform-funded request fails with HTTP 500"
             )
         logger.log(
             level,
