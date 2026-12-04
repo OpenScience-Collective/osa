@@ -13,9 +13,9 @@ If you run OSA yourself, your own configuration decides the model provider, logg
   apart from the log lines described under [Server logs](#what-is-stored).
   It holds a conversation in memory for 24 hours after its last message so you can continue it;
   after that it cannot be continued, and it is removed at the next new chat in that community or on a restart.
-- The models run under zero data retention agreements:
-  the provider is not to store your prompts or the replies once it has answered,
-  apart from a short in-memory prompt cache, and is not to train on them.
+- The models run on Amazon Bedrock, which does not store your prompts or the replies once it has answered,
+  apart from a short in-memory prompt cache, and does not train on them.
+  OSA does not turn on Bedrock's own request logging.
 - Usage metrics record how each request was served (model, token counts, cost, timing, tool names, conversation id),
   never what was asked or answered.
   With "Share usage data" off in the Privacy choices dialog, a request's row keeps only the counts, costs and timing:
