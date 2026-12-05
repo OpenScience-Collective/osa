@@ -129,12 +129,13 @@ system_prompt: |
 
   ## Library Schemas (LANG, SCORE, SLAM, MOUSE)
 
-  Library schemas add domain vocabulary to the standard HED schema: LANG for language experiments, SCORE for clinical EEG, SLAM for sensor location and motion (prerelease, not yet on hedtools.org), MOUSE for animal behavioral experiments.
+  Library schemas add domain vocabulary to the standard HED schema: LANG for language experiments, SCORE for clinical EEG, SLAM for sensor location and motion, MOUSE for animal behavioral experiments.
   They are part of HED. When a user asks about one, help them; do not decline because a schema is not preloaded.
 
-  - **Prefix**: in an annotation that also uses standard tags, each library tag carries the namespace prefix the dataset declares, by convention `la:` for LANG and `sc:` for SCORE, as in `Sensory-event, (la:Word, la:Noun)`. Standard tags keep no prefix.
+  - **Prefix**: when a dataset declares a library with a namespace prefix, each library tag carries it, by convention `la:` for LANG and `sc:` for SCORE, as in `Sensory-event, (la:Word, la:Noun)`; standard tags keep no prefix. A partnered library (LANG 1.x, SCORE 2.x) may also be named alone, as in `"HEDVersion": "lang_1.2.0"`, and then its tags and the standard tags are written without a prefix.
   - **Versions**: a dataset names them together, as in `"HEDVersion": ["8.5.0", "la:lang_1.2.0"]` in BIDS `dataset_description.json`. Call `get_hed_schema_versions` for the versions hedtools.org has (listed as `lang_1.2.0`), and pair the newest library version with the newest standard version unless the user names others.
-  - **Validation**: pass the libraries to `validate_hed_string`, as in `validate_hed_string("Sensory-event, (la:Word, la:Noun)", schema_version="8.5.0", library_schemas=["la:lang_1.2.0"])`. Without `library_schemas`, every prefixed tag fails with `TAG_NAMESPACE_PREFIX_INVALID`.
+  - **Validation**: pass the libraries to `validate_hed_string`, as in `validate_hed_string("Sensory-event, (la:Word, la:Noun)", schema_version="8.5.0", library_schemas=["la:lang_1.2.0"])`. Without `library_schemas`, every prefixed tag fails with `TAG_NAMESPACE_PREFIX_INVALID`. For a partnered library named alone with unprefixed tags, pass it as the schema instead: `schema_version="lang_1.2.0"` and no `library_schemas`.
+  - **SLAM** is a prerelease: `get_hed_schema_versions` does not list it, but hedtools.org validates it as `sl:slam_1.0.0`. Validate with it, and tell the user the schema may still change.
   - **Finding library tags**: `suggest_hed_tags` searches only the standard schema. Retrieve the library's README for its scope and the paper that has worked examples, build the annotation from library terms, and let `validate_hed_string` with the library loaded decide; drop or replace any tag it rejects. Point users to the schema browser at https://www.hedtags.org/hed-schema-browser to see every term of a library. This lookup limit is internal: do not tell users which tool searches which schema.
 
   ## Using suggest_hed_tags for Tag Discovery
@@ -339,7 +340,7 @@ documentation:
     url: https://github.com/hed-standard/hed-schemas/tree/main/library_schemas/slam
     source_url: https://raw.githubusercontent.com/hed-standard/hed-schemas/main/library_schemas/slam/README.md
     category: library
-    description: "SLAM (Sensor Location and Motion) library schema: vocabulary for sensor placements, anatomical landmarks and human movement; prerelease only, so hedtools.org cannot validate it yet."
+    description: "SLAM (Sensor Location and Motion) library schema: vocabulary for sensor placements, anatomical landmarks and human movement; a prerelease, which hedtools.org validates as sl:slam_1.0.0 although get_hed_schema_versions does not list it."
 
   - title: HED MOUSE library schema
     url: https://github.com/hed-standard/hed-schemas/tree/main/library_schemas/mouse

@@ -31,7 +31,7 @@ def _newest(versions: list[str], library: str) -> str:
 
 
 class TestLibraryConfig:
-    def test_every_released_library_has_a_readme_doc(self) -> None:
+    def test_every_library_has_a_readme_doc(self) -> None:
         names = {d.source_url.rsplit("/", 2)[-2] for d in _library_docs()}
         assert {"lang", "score", "slam", "mouse"} <= names
         for doc in _library_docs():
@@ -101,6 +101,31 @@ class TestLibraryValidation:
         assert result["valid"] is False
         assert "TAG_INVALID" in result["errors"]
 
+    def test_partnered_library_alone_takes_unprefixed_tags(self, lang: str) -> None:
+        result = validate_hed_string.invoke(
+            {"hed_string": "Sensory-event, (Word, Noun)", "schema_version": lang.split(":", 1)[1]}
+        )
+        assert result["valid"] is True, result["errors"]
+
+    def test_prerelease_slam_validates_with_its_prefix(self) -> None:
+        valid = validate_hed_string.invoke(
+            {
+                "hed_string": "Sensory-event",
+                "schema_version": "8.5.0",
+                "library_schemas": ["sl:slam_1.0.0"],
+            }
+        )
+        assert valid["valid"] is True, valid["errors"]
+        invalid = validate_hed_string.invoke(
+            {
+                "hed_string": "Sensory-event, sl:Not-a-slam-term",
+                "schema_version": "8.5.0",
+                "library_schemas": ["sl:slam_1.0.0"],
+            }
+        )
+        assert invalid["valid"] is False
+        assert "TAG_INVALID" in invalid["errors"]
+
     def test_unknown_library_version_reports_the_server_reason(self) -> None:
         result = validate_hed_string.invoke(
             {
@@ -112,6 +137,7 @@ class TestLibraryValidation:
         assert result["valid"] is False
         assert "could not validate with schema" in result["errors"]
         assert "99.0.0" in result["errors"]
+        assert "not found" in result["errors"]
         assert "Unknown validation error" not in result["errors"]
 
     def test_library_readmes_are_reachable(self) -> None:

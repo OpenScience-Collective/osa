@@ -73,7 +73,7 @@ _LIBRARY_SCHEMA_RE = re.compile(r"^[a-z][a-z0-9]*:[a-z][a-z0-9]*_\d+\.\d+\.\d+$"
 @tool
 def validate_hed_string(
     hed_string: str,
-    schema_version: str = "8.4.0",
+    schema_version: str = "8.5.0",
     library_schemas: list[str] | None = None,
 ) -> dict[str, Any]:
     """Validate a HED annotation string using the hedtools.org API.
@@ -89,7 +89,9 @@ def validate_hed_string(
 
     Args:
         hed_string: The HED annotation string to validate (e.g., "Onset, Sensory-event")
-        schema_version: Standard HED schema version to validate against (default: "8.4.0")
+        schema_version: Standard HED schema version to validate against (default: "8.5.0").
+            A partnered library named alone, such as "lang_1.2.0", is also accepted;
+            its tags and the standard tags are then written without a prefix.
         library_schemas: Library schemas to load with the standard schema, each as
             "<prefix>:<library>_<version>", for example ["la:lang_1.2.0"] or
             ["sc:score_2.2.0"]. Tags from a library carry its prefix in the string
@@ -341,7 +343,7 @@ def get_hed_schema_versions() -> dict[str, Any]:
     """Get list of available HED schema versions from hedtools.org.
 
     Use this to check which schema versions are available for validation.
-    Most users should use the latest stable version (currently 8.4.0).
+    Most users should use the latest stable version (currently 8.5.0).
 
     Returns:
         dict with:
@@ -351,7 +353,7 @@ def get_hed_schema_versions() -> dict[str, Any]:
     Example:
         >>> result = get_hed_schema_versions()
         >>> print(result["versions"][:5])
-        ['8.4.0', '8.3.0', '8.2.0', '8.1.0', '8.0.0']
+        ['8.5.0', '8.4.0', '8.3.0', '8.2.0', '8.1.0']
     """
     url = "https://hedtools.org/hed/schema_versions"
 
