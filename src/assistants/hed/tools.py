@@ -65,8 +65,17 @@ def _get_session_info(base_url: str = "https://hedtools.org/hed") -> tuple[str, 
     return cookie, csrf_token
 
 
+# A library schema as hedtools.org expects it next to the standard version: a namespace
+# prefix, the library name and its version, as in "la:lang_1.2.0" or "sc:score_2.2.0".
+_LIBRARY_SCHEMA_RE = re.compile(r"^[a-z][a-z0-9]*:[a-z][a-z0-9]*_\d+\.\d+\.\d+$")
+
+
 @tool
-def validate_hed_string(hed_string: str, schema_version: str = "8.4.0") -> dict[str, Any]:
+def validate_hed_string(
+    hed_string: str,
+    schema_version: str = "8.4.0",
+    library_schemas: list[str] | None = None,
+) -> dict[str, Any]:
     """Validate a HED annotation string using the hedtools.org API.
 
     **Primary Use**: Self-check tool for the agent to validate examples BEFORE showing to users.
@@ -80,7 +89,12 @@ def validate_hed_string(hed_string: str, schema_version: str = "8.4.0") -> dict[
 
     Args:
         hed_string: The HED annotation string to validate (e.g., "Onset, Sensory-event")
-        schema_version: HED schema version to validate against (default: "8.4.0")
+        schema_version: Standard HED schema version to validate against (default: "8.4.0")
+        library_schemas: Library schemas to load with the standard schema, each as
+            "<prefix>:<library>_<version>", for example ["la:lang_1.2.0"] or
+            ["sc:score_2.2.0"]. Tags from a library carry its prefix in the string
+            ("la:Word"). Without this, every prefixed tag fails with
+            TAG_NAMESPACE_PREFIX_INVALID.
 
     Returns:
         dict with:
@@ -98,6 +112,21 @@ def validate_hed_string(hed_string: str, schema_version: str = "8.4.0") -> dict[
     base_url = "https://hedtools.org/hed"
     url = f"{base_url}/services_submit"
 
+    libraries = [lib.strip() for lib in library_schemas or []]
+    malformed = [lib for lib in libraries if not _LIBRARY_SCHEMA_RE.match(lib)]
+    if malformed:
+        return {
+            "valid": False,
+            "errors": f"Malformed library schema {malformed}: write each as "
+            '"<prefix>:<library>_<version>", for example "la:lang_1.2.0". '
+            "Call get_hed_schema_versions for the library versions hedtools.org has.",
+            "schema_version": schema_version,
+        }
+    # hedtools.org loads a library only when schema_version is a list that also names
+    # the standard version; a single string loads that one schema.
+    requested: str | list[str] = [schema_version, *libraries] if libraries else schema_version
+    requested_label = json.dumps(requested) if libraries else schema_version
+
     try:
         # Get session cookie and CSRF token
         cookie, csrf_token = _get_session_info(base_url)
@@ -105,7 +134,7 @@ def validate_hed_string(hed_string: str, schema_version: str = "8.4.0") -> dict[
         # Prepare payload (service name changed from docs - API uses strings_validate)
         payload = {
             "service": "strings_validate",
-            "schema_version": schema_version,
+            "schema_version": requested,
             "string_list": [hed_string],
             "check_for_warnings": False,
         }
@@ -122,6 +151,16 @@ def validate_hed_string(hed_string: str, schema_version: str = "8.4.0") -> dict[
         response.raise_for_status()
         result = response.json()
 
+        # A schema that cannot be loaded (an unknown version, a library without its
+        # prefix) comes back as error_type and error_msg with no results.
+        if result.get("error_type"):
+            return {
+                "valid": False,
+                "errors": f"hedtools.org could not validate with schema {requested_label}: "
+                f"{result.get('error_msg') or result['error_type']}",
+                "schema_version": requested_label,
+            }
+
         results = result.get("results", {})
         msg_category = results.get("msg_category", "error")
 
@@ -129,13 +168,13 @@ def validate_hed_string(hed_string: str, schema_version: str = "8.4.0") -> dict[
             return {
                 "valid": True,
                 "errors": "",
-                "schema_version": results.get("schema_version", schema_version),
+                "schema_version": results.get("schema_version", requested_label),
             }
         else:
             return {
                 "valid": False,
                 "errors": results.get("data", "Unknown validation error"),
-                "schema_version": results.get("schema_version", schema_version),
+                "schema_version": results.get("schema_version", requested_label),
             }
 
     except httpx.HTTPError as e:
@@ -145,7 +184,7 @@ def validate_hed_string(hed_string: str, schema_version: str = "8.4.0") -> dict[
             "errors": "Validation service is temporarily unavailable. "
             "Do NOT present unvalidated HED tags to users. "
             "Tell the user you cannot validate right now.",
-            "schema_version": schema_version,
+            "schema_version": requested_label,
         }
     except Exception:
         logger.exception("Unexpected error during HED validation")
@@ -154,7 +193,7 @@ def validate_hed_string(hed_string: str, schema_version: str = "8.4.0") -> dict[
             "errors": "Validation failed due to an internal error. "
             "Do NOT present unvalidated HED tags to users. "
             "Tell the user you cannot validate right now.",
-            "schema_version": schema_version,
+            "schema_version": requested_label,
         }
 
 
