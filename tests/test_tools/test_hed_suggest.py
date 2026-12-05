@@ -161,6 +161,39 @@ class TestDaemonErrors:
         assert _VALIDATE_INSTRUCTION in result["error"]
         assert result["press"] == []
 
+    def test_a_failed_item_is_named_and_the_others_keep_their_tags(self, daemon_url):
+        body = {
+            "apiVersion": "1.0",
+            "results": [
+                {"index": 0, "query": "press", "suggestions": [{"tag": "Press"}]},
+                {
+                    "index": 1,
+                    "query": "flash",
+                    "error": {"code": "INTERNAL_ERROR", "message": "internal error"},
+                },
+            ],
+        }
+        with respx.mock() as mock:
+            mock.post(daemon_url).mock(return_value=httpx.Response(200, json=body))
+            result = suggest_hed_tags.invoke({"search_terms": ["press", "flash"]})
+
+        assert result["press"] == ["Press"]
+        assert result["flash"] == []
+        assert "'flash' (INTERNAL_ERROR)" in result["error"]
+        assert "'press'" not in result["error"]
+        assert _VALIDATE_INSTRUCTION in result["error"]
+
+    @pytest.mark.parametrize(("top_n", "sent"), [(0, 1), (99, 50)])
+    def test_top_n_is_held_to_the_daemons_range(self, daemon_url, top_n, sent):
+        busy = httpx.Response(
+            503, headers={"Retry-After": "30"}, json=_error_body("OVERLOADED", "busy")
+        )
+        with respx.mock() as mock:
+            route = mock.post(daemon_url).mock(return_value=busy)
+            suggest_hed_tags.invoke({"search_terms": ["press"], "top_n": top_n})
+
+        assert json.loads(route.calls[0].request.content)["top"] == sent
+
     def test_timeout_returns_the_error_result(self, daemon_url):
         with respx.mock() as mock:
             mock.post(daemon_url).mock(side_effect=httpx.ReadTimeout("timed out"))
