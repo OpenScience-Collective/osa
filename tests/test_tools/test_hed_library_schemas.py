@@ -125,6 +125,10 @@ class TestLibraryValidation:
         )
         assert invalid["valid"] is False
         assert "TAG_INVALID" in invalid["errors"]
+        alone = validate_hed_string.invoke(
+            {"hed_string": "Sensory-event, Nasion", "schema_version": "slam_1.0.0"}
+        )
+        assert alone["valid"] is True, alone["errors"]
 
     def test_unknown_library_version_reports_the_server_reason(self) -> None:
         result = validate_hed_string.invoke(
