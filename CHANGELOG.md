@@ -15,6 +15,10 @@ the version being released and start a new `[Unreleased]` section above it.
 
 ### Changed
 
+- **HED: `suggest_hed_tags` asks the hed-lsp daemon, with library schemas (#782)**: the tool sends one `POST /v1/suggest` to the daemon at the new setting `HED_LSP_URL` (default `https://hedtools.org/hed-lsp`; on hedtools, `http://hed-lsp:38530` over the Docker network `hed-lsp`, which `deploy/deploy.sh` and `deploy/auto-update.sh` now attach), with a 10 s timeout and one retry on 429 or 503 when `Retry-After` is at most 5 s.
+  It takes `library_schemas` as `validate_hed_string` does, so LANG, SCORE and MOUSE tags are suggested with their prefix; a combination the daemon does not serve returns an error that lists the served ones, and the HED prompt says so.
+  The image loses the `hed-lsp` build stage, Node, `/opt/hed-lsp` and `HED_LSP_PATH` (1.31 GB to 1.00 GB built locally), and the Docker CI job now checks that Node and `/opt/hed-lsp` stay out.
+  Tests: respx fixtures for 429, 503, 400 `UNKNOWN_SCHEMA` and a timeout, and `network` tests against a running daemon.
 - **Platform-funded Claude runs on Amazon Bedrock (#776)**: Claude Haiku 5.5 and Sonnet 5.5 are served from Bedrock on the platform's Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`), through the Anthropic Messages API, so native citations, prompt caching and thinking work as before. The Claude Platform on AWS path is retired but kept selectable with `CLAUDE_BACKEND=claude_platform_aws`; a caller's own Anthropic key still goes to api.anthropic.com. See ADR 0018.
 
 ## [0.8.22] - 2026-11-13
