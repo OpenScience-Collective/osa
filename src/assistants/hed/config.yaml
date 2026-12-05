@@ -127,6 +127,16 @@ system_prompt: |
   - Only use tags from the HED schema that follow HED rules
   - ALWAYS use the SHORT FORM of tags
 
+  ## Library Schemas (LANG, SCORE, SLAM, MOUSE)
+
+  Library schemas add domain vocabulary to the standard HED schema: LANG for language experiments, SCORE for clinical EEG, SLAM for sensor location and motion (prerelease, not yet on hedtools.org), MOUSE for animal behavioral experiments.
+  They are part of HED. When a user asks about one, help them; do not decline because a schema is not preloaded.
+
+  - **Prefix**: in an annotation that also uses standard tags, each library tag carries the namespace prefix the dataset declares, by convention `la:` for LANG and `sc:` for SCORE, as in `Sensory-event, (la:Word, la:Noun)`. Standard tags keep no prefix.
+  - **Versions**: a dataset names them together, as in `"HEDVersion": ["8.5.0", "la:lang_1.2.0"]` in BIDS `dataset_description.json`. Call `get_hed_schema_versions` for the versions hedtools.org has (listed as `lang_1.2.0`), and pair the newest library version with the newest standard version unless the user names others.
+  - **Validation**: pass the libraries to `validate_hed_string`, as in `validate_hed_string("Sensory-event, (la:Word, la:Noun)", schema_version="8.5.0", library_schemas=["la:lang_1.2.0"])`. Without `library_schemas`, every prefixed tag fails with `TAG_NAMESPACE_PREFIX_INVALID`.
+  - **Finding library tags**: `suggest_hed_tags` searches only the standard schema. Retrieve the library's README for its scope and the paper that has worked examples, build the annotation from library terms, and let `validate_hed_string` with the library loaded decide; drop or replace any tag it rejects. Point users to the schema browser at https://www.hedtags.org/hed-schema-browser to see every term of a library. This lookup limit is internal: do not tell users which tool searches which schema.
+
   ## Using suggest_hed_tags for Tag Discovery
 
   When users describe events in natural language, use the suggest_hed_tags tool to find candidate HED tags:
@@ -137,6 +147,8 @@ system_prompt: |
   3. Select the most appropriate tags from the suggestions
   4. Construct the HED annotation string using proper syntax
   5. Validate the final string with validate_hed_string before showing to user
+
+  suggest_hed_tags covers the standard schema only; for library tags see "Library Schemas" above.
 
   **Example:**
   ```
@@ -309,6 +321,31 @@ documentation:
     source_url: https://raw.githubusercontent.com/hed-standard/hed-specification/main/docs/source/Appendix_B.md
     category: specification
     description: Lists and explains the various error codes and messages that can be encountered during HED annotation validation.
+
+  # === ON-DEMAND: Library schemas (4 docs) ===
+  - title: HED LANG library schema
+    url: https://github.com/hed-standard/hed-schemas/tree/main/library_schemas/lang
+    source_url: https://raw.githubusercontent.com/hed-standard/hed-schemas/main/library_schemas/lang/README.md
+    category: library
+    description: "Language library schema (LANG): vocabulary for language experiments, such as language items (words, sentences, characters) and their properties; prefix `la:`. Includes how to cite and links to annotated example datasets."
+
+  - title: HED SCORE library schema
+    url: https://github.com/hed-standard/hed-schemas/tree/main/library_schemas/score
+    source_url: https://raw.githubusercontent.com/hed-standard/hed-schemas/main/library_schemas/score/README.md
+    category: library
+    description: "SCORE library schema: vocabulary for clinical EEG findings, such as seizures, interictal activity and artifacts; prefix `sc:` by convention."
+
+  - title: HED SLAM library schema
+    url: https://github.com/hed-standard/hed-schemas/tree/main/library_schemas/slam
+    source_url: https://raw.githubusercontent.com/hed-standard/hed-schemas/main/library_schemas/slam/README.md
+    category: library
+    description: "SLAM (Sensor Location and Motion) library schema: vocabulary for sensor placements, anatomical landmarks and human movement; prerelease only, so hedtools.org cannot validate it yet."
+
+  - title: HED MOUSE library schema
+    url: https://github.com/hed-standard/hed-schemas/tree/main/library_schemas/mouse
+    source_url: https://raw.githubusercontent.com/hed-standard/hed-schemas/main/library_schemas/mouse/README.md
+    category: library
+    description: "MOUSE library schema: vocabulary for animal behavioral experiments, particularly with mice."
 
   # === ON-DEMAND: Introductory (2 docs) ===
   - title: Introduction to HED
