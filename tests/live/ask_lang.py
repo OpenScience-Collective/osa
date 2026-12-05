@@ -9,6 +9,8 @@ import asyncio
 import sys
 import warnings
 
+from langchain_core.messages import ToolMessage
+
 from src.assistants import discover_assistants, registry
 from src.core.services import anthropic_models
 from src.core.services.anthropic_llm import create_anthropic_llm
@@ -28,6 +30,9 @@ def main() -> None:
     result = asyncio.run(assistant.ainvoke(QUESTION))
     for call in result.get("tool_calls", []):
         print("TOOL", call.get("name"), str(call.get("args"))[:300])
+    for message in result["messages"]:
+        if isinstance(message, ToolMessage):
+            print("RESULT", message.name, str(message.content)[:300])
     print("----")
     print(result["messages"][-1].content)
 
