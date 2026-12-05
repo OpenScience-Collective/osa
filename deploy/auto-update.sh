@@ -271,6 +271,7 @@ deploy_update() {
 
     if [ $? -eq 0 ]; then
         log "Container started successfully"
+        connect_hed_lsp_network
 
         # Wait for health check
         log "Waiting for container to be healthy..."
@@ -286,6 +287,21 @@ deploy_update() {
         return 0
     else
         error_exit "Failed to start container"
+    fi
+}
+
+# suggest_hed_tags reaches the hed-lsp daemon over the Docker network `hed-lsp`
+# (HED_LSP_URL=http://hed-lsp:38530), which gives each container its own client address
+# for the daemon's rate limit. Without the network the tool uses HED_LSP_URL as set.
+connect_hed_lsp_network() {
+    if docker network inspect hed-lsp > /dev/null 2>&1; then
+        if docker network connect hed-lsp "$CONTAINER_NAME"; then
+            log "Connected ${CONTAINER_NAME} to the hed-lsp network"
+        else
+            log "Warning: Could not connect ${CONTAINER_NAME} to the hed-lsp network"
+        fi
+    else
+        log "Warning: Docker network hed-lsp not found; ${CONTAINER_NAME} is not attached to it"
     fi
 }
 
