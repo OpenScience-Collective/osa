@@ -97,6 +97,7 @@ class TestDocumentValidation:
             "integration",
             "reference",
             "examples",
+            "library",
         }
 
         for doc in hed_registry.docs:
