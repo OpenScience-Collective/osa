@@ -4,7 +4,7 @@ These are tools that cannot be auto-generated from YAML config because
 they require specialized logic (API calls, CLI tools, etc.):
 
 - validate_hed_string: Validate HED annotations via hedtools.org API
-- suggest_hed_tags: Suggest candidate tags with hed-lsp's keyword and schema lookup
+- suggest_hed_tags: Suggest candidate tags from the hed-lsp daemon's keyword and schema lookup
 - get_hed_schema_versions: Get available HED schema versions
 
 Generic tools (doc retrieval, knowledge search) are auto-generated
@@ -13,14 +13,14 @@ by CommunityAssistant based on the YAML config.
 
 import json
 import logging
-import os
 import re
-import shutil
-import subprocess
+import time
 from typing import Any
 
 import httpx
 from langchain_core.tools import tool
+
+from src.api.config import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -199,29 +199,64 @@ def validate_hed_string(
         }
 
 
-def _hed_suggest_env() -> dict[str, str]:
-    """Environment for the hed-suggest process: PATH, so `node` is found, and nothing else.
+_SUGGEST_TIMEOUT_S = 10.0
+# A 429 or 503 is retried once when the daemon asks for a wait this short or shorter;
+# a longer wait would stall the conversation, so the tool answers with an error instead.
+_MAX_RETRY_AFTER_S = 5
+_VALIDATE_INSTRUCTION = "You MUST use validate_hed_string to verify any tags you want to use."
 
-    The server process holds the model provider keys and other secrets, and the lookup
-    needs none of them.
-    """
-    return {"PATH": os.environ.get("PATH", os.defpath)}
+
+def _suggest_error(message: str, search_terms: list[str]) -> dict[str, Any]:
+    """The error result: a message, the validation instruction, and an empty list per term."""
+    return {"error": f"{message} {_VALIDATE_INSTRUCTION}", **{term: [] for term in search_terms}}
+
+
+def _retry_after_seconds(response: httpx.Response) -> int | None:
+    """The whole seconds of a Retry-After header, or None when it is absent or not a number."""
+    value = response.headers.get("Retry-After", "").strip()
+    return int(value) if value.isdigit() else None
+
+
+def _post_suggest(url: str, payload: dict[str, Any]) -> httpx.Response:
+    """POST to the daemon, retrying once on 429 or 503 when Retry-After is short."""
+    response = httpx.post(url, json=payload, timeout=_SUGGEST_TIMEOUT_S)
+    if response.status_code in (429, 503):
+        wait = _retry_after_seconds(response)
+        if wait is not None and wait <= _MAX_RETRY_AFTER_S:
+            logger.info("hed-lsp daemon answered %d; retrying in %d s", response.status_code, wait)
+            time.sleep(wait)
+            response = httpx.post(url, json=payload, timeout=_SUGGEST_TIMEOUT_S)
+    return response
+
+
+def _daemon_error(response: httpx.Response) -> dict[str, Any]:
+    """The daemon's error object ({code, message, details}), or {} when the body has none."""
+    try:
+        body = response.json()
+    except ValueError:
+        return {}
+    error = body.get("error") if isinstance(body, dict) else None
+    return error if isinstance(error, dict) else {}
 
 
 @tool
-def suggest_hed_tags(search_terms: list[str], top_n: int = 10) -> dict[str, Any]:
+def suggest_hed_tags(
+    search_terms: list[str],
+    top_n: int = 10,
+    schema_version: str = "8.5.0",
+    library_schemas: list[str] | None = None,
+) -> dict[str, Any]:
     """Suggest candidate HED tags for short search terms.
 
     Use this tool to find HED tags that may match a concept in an event description.
-    It runs hed-lsp's hed-suggest program, which is a keyword lookup, not an embedding
-    search: every word of a term is looked up in a map of common neuroscience words,
-    then the whole term is matched as a substring of the tag names in the HED schema.
-    Short, concrete terms of one or two words work best ("press", "button press",
-    "flash"); a sentence matches almost nothing.
+    It asks the hed-lsp daemon, which runs a keyword lookup, not an embedding search:
+    every word of a term is looked up in a map of common neuroscience words, then the
+    whole term is matched against the tag names in the schema. Short, concrete terms of
+    one or two words work best ("press", "button press", "flash"); a sentence matches
+    almost nothing.
 
-    The suggestions are candidates, not valid tags. The keyword map is not checked
-    against the schema, so some suggestions are not tags in HED 8.4.0 (for example
-    "Button" and "Flash"). Always check the final annotation with validate_hed_string.
+    The suggestions are candidates, not valid tags. Always check the final annotation
+    with validate_hed_string, with the same schema_version and library_schemas.
 
     **Workflow**:
     1. User describes events in natural language (e.g., "button press", "visual flash")
@@ -232,110 +267,84 @@ def suggest_hed_tags(search_terms: list[str], top_n: int = 10) -> dict[str, Any]
     Args:
         search_terms: List of short search terms, one per concept
                      (e.g., ["button press", "visual stimulus", "response"]).
-                     A term that starts with "-" is not looked up and gets an
-                     empty list.
-        top_n: Maximum number of suggestions per term (default: 10)
+        top_n: Maximum number of suggestions per term (default: 10, at most 50)
+        schema_version: Standard HED schema version to search (default: "8.5.0").
+        library_schemas: Library schemas to search with the standard schema, each as
+            "<prefix>:<library>_<version>", for example ["la:lang_1.2.0"] or
+            ["sc:score_2.2.0"]. Library suggestions carry the prefix ("la:Noun").
+            Only some combinations are served; an unserved one returns an error that
+            lists the served schemas.
 
     Returns:
         dict mapping each search term to a list of suggested HED tags.
-        If hed-suggest is unavailable or fails, includes an "error" key
+        If the daemon is unavailable or refuses the request, includes an "error" key
         with a message and empty lists for each term.
 
     Example:
-        >>> result = suggest_hed_tags(["button press", "visual flash"])
+        >>> result = suggest_hed_tags(["button press"])
         >>> print(result)
-        {
-            "button press": ["Button", "Response-button", "Mouse-button", "Press"],
-            "visual flash": ["Flash", "Flickering", "Visual-presentation"]
-        }
+        {"button press": ["Button", "Response-button", "Mouse-button", "Press"]}
+        >>> suggest_hed_tags(["noun"], library_schemas=["la:lang_1.2.0"])
+        {"noun": ["la:Noun-class", "la:Noun", "la:Noun-phrase", ...]}
     """
-    # Try to find hed-suggest CLI
-    # 1. Check if it's in PATH (global install)
-    # 2. Check configured path via HED_LSP_PATH env var
-    # 3. Check common local dev path
-    cli_path = shutil.which("hed-suggest")
+    libraries = [lib.strip() for lib in library_schemas or []]
+    malformed = [lib for lib in libraries if not _LIBRARY_SCHEMA_RE.match(lib)]
+    if malformed:
+        return _suggest_error(
+            f"Malformed library schema {malformed}: write each as "
+            '"<prefix>:<library>_<version>", for example "la:lang_1.2.0".',
+            search_terms,
+        )
+    spec = ",".join([schema_version.strip(), *libraries])
 
-    if not cli_path:
-        # Check env var for local dev path
-        hed_lsp_path = os.environ.get("HED_LSP_PATH")
-        if hed_lsp_path:
-            candidate = os.path.join(hed_lsp_path, "server", "out", "cli.js")
-            if os.path.exists(candidate):
-                cli_path = candidate
-
-    if not cli_path:
-        # Check common local dev path
-        dev_path = os.path.expanduser("~/Documents/git/HED/hed-lsp/server/out/cli.js")
-        if os.path.exists(dev_path):
-            cli_path = dev_path
-
-    if not cli_path:
-        logger.warning("hed-suggest CLI not found; tag suggestions unavailable")
-        return {
-            "error": "Tag suggestion tool is not available. "
-            "You MUST use validate_hed_string to verify any tags you want to use.",
-            **{term: [] for term in search_terms},
-        }
-
-    # hed-suggest reads every argument that starts with "-" as an option, so a term such
-    # as "--semantic" would switch its mode. Those terms are not looked up and map to [].
-    skipped = {term: [] for term in search_terms if term.startswith("-")}
-    queries = [term for term in search_terms if term not in skipped]
-    if skipped and not queries:
-        return skipped
+    url = f"{get_settings().hed_lsp_url.rstrip('/')}/v1/suggest"
+    payload = {"queries": list(search_terms), "schema": spec, "top": top_n}
 
     try:
-        # Build command
-        cmd = ["node", cli_path] if cli_path.endswith(".js") else [cli_path]
-        cmd.extend(["--json", "--top", str(top_n)])
-        cmd.extend(queries)
+        response = _post_suggest(url, payload)
+    except httpx.TimeoutException:
+        logger.warning("hed-lsp daemon at %s timed out after %s s", url, _SUGGEST_TIMEOUT_S)
+        return _suggest_error("Tag suggestion tool timed out.", search_terms)
+    except httpx.HTTPError as e:
+        logger.warning("hed-lsp daemon at %s could not be reached: %s", url, e)
+        return _suggest_error("Tag suggestion tool is not available.", search_terms)
+    except Exception:
+        logger.exception("Unexpected error calling the hed-lsp daemon at %s", url)
+        return _suggest_error("Tag suggestion tool encountered an error.", search_terms)
 
-        # Run CLI
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            env=_hed_suggest_env(),
+    if response.status_code != 200:
+        error = _daemon_error(response)
+        code = error.get("code", f"HTTP {response.status_code}")
+        logger.warning(
+            "hed-lsp daemon answered %d %s for schema %s", response.status_code, code, spec
+        )
+        if code == "UNKNOWN_SCHEMA":
+            allowed = (error.get("details") or {}).get("allowed") or []
+            return _suggest_error(
+                f"Schema {spec!r} is not served for tag suggestions. Served schemas: "
+                f"{json.dumps(allowed)}. Call again with one of them, as schema_version "
+                "and library_schemas, or without library_schemas.",
+                search_terms,
+            )
+        if response.status_code in (429, 503):
+            return _suggest_error("Tag suggestion tool is busy right now.", search_terms)
+        return _suggest_error(
+            f"Tag suggestion tool refused the request ({code}: {error.get('message', '')}).",
+            search_terms,
         )
 
-        if result.returncode != 0:
-            logger.warning(
-                "hed-suggest CLI failed with exit code %d: %s",
-                result.returncode,
-                result.stderr[:200] if result.stderr else "(no stderr)",
-            )
-            return {
-                "error": "Tag suggestion tool failed. "
-                "You MUST use validate_hed_string to verify any tags you want to use.",
-                **{term: [] for term in search_terms},
-            }
-
-        # Parse JSON from stdout
-        output = json.loads(result.stdout)
-        return {**output, **skipped}
-
-    except subprocess.TimeoutExpired:
-        logger.error("hed-suggest CLI timed out after 30 seconds")
-        return {
-            "error": "Tag suggestion tool timed out. "
-            "You MUST use validate_hed_string to verify any tags you want to use.",
-            **{term: [] for term in search_terms},
-        }
-    except json.JSONDecodeError as e:
-        logger.error("hed-suggest CLI returned invalid JSON: %s", e)
-        return {
-            "error": "Tag suggestion tool returned invalid data. "
-            "You MUST use validate_hed_string to verify any tags you want to use.",
-            **{term: [] for term in search_terms},
-        }
-    except Exception:
-        logger.exception("Unexpected error in suggest_hed_tags")
-        return {
-            "error": "Tag suggestion tool encountered an error. "
-            "You MUST use validate_hed_string to verify any tags you want to use.",
-            **{term: [] for term in search_terms},
-        }
+    try:
+        results = response.json()["results"]
+        suggestions: dict[str, Any] = {term: [] for term in search_terms}
+        for item in results:
+            if "error" in item:
+                continue
+            term = search_terms[item["index"]]
+            suggestions[term] = [s["tag"] for s in item.get("suggestions", [])]
+    except (ValueError, KeyError, TypeError, IndexError) as e:
+        logger.error("hed-lsp daemon returned an unexpected body: %s", e)
+        return _suggest_error("Tag suggestion tool returned invalid data.", search_terms)
+    return suggestions
 
 
 @tool

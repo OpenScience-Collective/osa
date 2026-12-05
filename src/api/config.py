@@ -201,6 +201,13 @@ class Settings(BaseSettings):
         default=None, description="PubMed/NCBI API key (optional, for higher rate limits)"
     )
 
+    # HED tag suggestions (suggest_hed_tags) come from the hed-lsp daemon. On hedtools
+    # the containers reach it over the Docker network `hed-lsp` (http://hed-lsp:38530).
+    hed_lsp_url: str = Field(
+        default="https://hedtools.org/hed-lsp",
+        description="Base URL of the hed-lsp daemon that answers POST /v1/suggest",
+    )
+
     # Knowledge Sync Scheduling
     # Master switch only; per-community schedules are defined in each community's config.yaml
     # Empty databases are automatically seeded on startup when sync is enabled

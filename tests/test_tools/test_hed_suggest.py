@@ -1,131 +1,192 @@
-"""Tests for the suggest_hed_tags tool and how it runs the hed-suggest program.
+"""Tests for the suggest_hed_tags tool and how it calls the hed-lsp daemon.
 
-No mocks. The argument and environment tests put a small real executable named
-`hed-suggest` on PATH, run the real tool against it, and read back what the process
-received. One more test runs the real hed-lsp program when a checkout of it exists
-(HED_LSP_PATH, or the usual local path) and is skipped otherwise; the deployed image is
-checked the same way by the Docker job in CI.
+The tests marked `network` ask a real daemon at HED_LSP_URL (for local runs, start one
+from a hed-lsp checkout with `node server/out/daemon/main.js` and set
+HED_LSP_URL=http://127.0.0.1:38530) and are skipped when it does not answer.
+HTTP fixtures (respx) stand in for the daemon only for the error, retry, and timeout
+paths, where the point is how the tool behaves under a given HTTP answer.
 """
 
+import json
 import os
-import shutil
-import sys
-from pathlib import Path
 
+import httpx
 import pytest
+import respx
 
+from src.api.config import get_settings
 from src.assistants.hed.tools import suggest_hed_tags
 
-_LOCAL_CHECKOUT = Path("~/Documents/git/HED/hed-lsp").expanduser()
+_VALIDATE_INSTRUCTION = "You MUST use validate_hed_string to verify any tags you want to use."
+_FIXTURE_URL = "http://hed-lsp.test"
+# Port 9 (discard) on loopback is closed, so a connection there is refused.
+_CLOSED_URL = "http://127.0.0.1:9"
 
 
-def _install_recording_program(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Put a `hed-suggest` on PATH that echoes its arguments and environment as JSON.
+@pytest.fixture
+def hed_lsp_url(monkeypatch: pytest.MonkeyPatch):
+    """Set HED_LSP_URL for one test; the cached settings are rebuilt before and after."""
 
-    Returns the marker file the program creates each time it runs.
-    """
-    marker = tmp_path / "ran"
-    program = tmp_path / "hed-suggest"
-    program.write_text(
-        f"#!{sys.executable}\n"
-        "import json, os, sys\n"
-        f"open({str(marker)!r}, 'w').close()\n"
-        "args = sys.argv[1:]\n"
-        "queries = args[3:]\n"
-        "print(json.dumps({'__args__': args, '__env__': sorted(os.environ),\n"
-        "                  **{q: [q.upper()] for q in queries}}))\n"
-    )
-    program.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ.get('PATH', '')}")
-    return marker
+    def _set(url: str) -> str:
+        monkeypatch.setenv("HED_LSP_URL", url)
+        get_settings.cache_clear()
+        return url
+
+    yield _set
+    get_settings.cache_clear()
 
 
-class TestTermsReachTheProgram:
-    """What suggest_hed_tags hands to hed-suggest."""
-
-    def test_terms_are_passed_after_the_options(self, tmp_path, monkeypatch):
-        _install_recording_program(tmp_path, monkeypatch)
-
-        result = suggest_hed_tags.invoke({"search_terms": ["button press", "flash"], "top_n": 4})
-
-        assert result["__args__"] == ["--json", "--top", "4", "button press", "flash"]
-        assert result["button press"] == ["BUTTON PRESS"]
-        assert result["flash"] == ["FLASH"]
-
-    def test_a_term_that_looks_like_an_option_is_not_passed(self, tmp_path, monkeypatch):
-        """hed-suggest reads "--semantic" as a switch, so the tool must not forward it."""
-        _install_recording_program(tmp_path, monkeypatch)
-
-        result = suggest_hed_tags.invoke(
-            {"search_terms": ["button press", "--semantic", "-s"], "top_n": 3}
-        )
-
-        assert result["__args__"] == ["--json", "--top", "3", "button press"]
-        # Every term the caller sent still appears in the answer.
-        assert result["--semantic"] == []
-        assert result["-s"] == []
-        assert result["button press"] == ["BUTTON PRESS"]
-
-    def test_only_option_like_terms_do_not_run_the_program(self, tmp_path, monkeypatch):
-        marker = _install_recording_program(tmp_path, monkeypatch)
-
-        result = suggest_hed_tags.invoke({"search_terms": ["--semantic", "-x"]})
-
-        assert result == {"--semantic": [], "-x": []}
-        assert not marker.exists()
+@pytest.fixture
+def daemon_url(hed_lsp_url):
+    """The suggest endpoint of the fixture host that respx answers for."""
+    return f"{hed_lsp_url(_FIXTURE_URL)}/v1/suggest"
 
 
-class TestProgramEnvironment:
-    def test_the_program_gets_path_and_none_of_the_servers_secrets(self, tmp_path, monkeypatch):
-        _install_recording_program(tmp_path, monkeypatch)
-        monkeypatch.setenv("OSA_TEST_SECRET", "do-not-leak")
-        monkeypatch.setenv("HOME", str(tmp_path))
-
-        result = suggest_hed_tags.invoke({"search_terms": ["press"]})
-
-        names = set(result["__env__"])
-        assert "PATH" in names
-        assert "OSA_TEST_SECRET" not in names
-        assert "HOME" not in names
+def _error_body(code: str, message: str, **details) -> dict:
+    error = {"code": code, "message": message}
+    if details:
+        error["details"] = details
+    return {"apiVersion": "1.0", "error": error}
 
 
-class TestProgramNotInstalled:
-    def test_missing_program_reports_unavailable_with_every_term(self, tmp_path, monkeypatch):
-        empty_bin = tmp_path / "bin"
-        empty_bin.mkdir()
-        monkeypatch.setenv("PATH", str(empty_bin))
-        monkeypatch.delenv("HED_LSP_PATH", raising=False)
-        # The tool also looks under ~/Documents/git/HED/hed-lsp; point that at nothing.
-        monkeypatch.setenv("HOME", str(tmp_path))
+class TestRetry:
+    def test_429_with_a_short_retry_after_is_retried_once(self, daemon_url):
+        ok = {
+            "apiVersion": "1.0",
+            "results": [{"index": 0, "query": "noun", "suggestions": [{"tag": "la:Noun"}]}],
+        }
+        with respx.mock(assert_all_called=True) as mock:
+            route = mock.post(daemon_url).mock(
+                side_effect=[
+                    httpx.Response(
+                        429,
+                        headers={"Retry-After": "1"},
+                        json=_error_body("RATE_LIMITED", "too many requests"),
+                    ),
+                    httpx.Response(200, json=ok),
+                ]
+            )
+            result = suggest_hed_tags.invoke(
+                {"search_terms": ["noun"], "top_n": 3, "library_schemas": ["la:lang_1.2.0"]}
+            )
 
-        result = suggest_hed_tags.invoke({"search_terms": ["press", "-x"]})
+        assert route.call_count == 2
+        assert result == {"noun": ["la:Noun"]}
+        # One request carries every term, the joined schema spec, and top_n.
+        sent = json.loads(route.calls.last.request.content)
+        assert sent == {"queries": ["noun"], "schema": "8.5.0,la:lang_1.2.0", "top": 3}
+
+    def test_503_with_a_long_retry_after_is_not_retried(self, daemon_url):
+        with respx.mock() as mock:
+            route = mock.post(daemon_url).mock(
+                return_value=httpx.Response(
+                    503,
+                    headers={"Retry-After": "30"},
+                    json=_error_body("SCHEMA_UNAVAILABLE", "schema is not available"),
+                )
+            )
+            result = suggest_hed_tags.invoke({"search_terms": ["press", "flash"]})
+
+        assert route.call_count == 1
+        assert _VALIDATE_INSTRUCTION in result["error"]
+        assert result["press"] == []
+        assert result["flash"] == []
+
+
+class TestDaemonErrors:
+    def test_unknown_schema_lists_the_served_specs(self, daemon_url):
+        allowed = ["8.5.0", "8.5.0,la:lang_1.2.0", "8.5.0,sc:score_2.2.0"]
+        with respx.mock() as mock:
+            mock.post(daemon_url).mock(
+                return_value=httpx.Response(
+                    400,
+                    json=_error_body(
+                        "UNKNOWN_SCHEMA",
+                        "schema is not one of the allowed schemas",
+                        allowed=allowed,
+                    ),
+                )
+            )
+            result = suggest_hed_tags.invoke(
+                {"search_terms": ["noun"], "library_schemas": ["la:lang_1.1.0"]}
+            )
+
+        assert "8.5.0,la:lang_1.1.0" in result["error"]
+        for spec in allowed:
+            assert spec in result["error"]
+        assert _VALIDATE_INSTRUCTION in result["error"]
+        assert result["noun"] == []
+
+    def test_timeout_returns_the_error_result(self, daemon_url):
+        with respx.mock() as mock:
+            mock.post(daemon_url).mock(side_effect=httpx.ReadTimeout("timed out"))
+            result = suggest_hed_tags.invoke({"search_terms": ["press"]})
+
+        assert "timed out" in result["error"]
+        assert _VALIDATE_INSTRUCTION in result["error"]
+        assert result["press"] == []
+
+
+class TestWithoutTheDaemon:
+    def test_unreachable_daemon_reports_unavailable_with_every_term(self, hed_lsp_url):
+        hed_lsp_url(_CLOSED_URL)
+
+        result = suggest_hed_tags.invoke({"search_terms": ["press", "flash"]})
 
         assert "not available" in result["error"]
-        assert result["press"] == []
-        assert result["-x"] == []
+        assert _VALIDATE_INSTRUCTION in result["error"]
+        assert result == {"error": result["error"], "press": [], "flash": []}
+
+    def test_malformed_library_schema_is_refused_before_any_request(self, hed_lsp_url):
+        hed_lsp_url(_CLOSED_URL)
+
+        result = suggest_hed_tags.invoke(
+            {"search_terms": ["noun"], "library_schemas": ["lang_1.2.0"]}
+        )
+
+        assert "Malformed library schema" in result["error"]
+        assert result["noun"] == []
 
 
-def _real_hed_lsp_root() -> Path | None:
-    """A checkout of hed-lsp with its server built, if this machine has one."""
-    candidates = [os.environ.get("HED_LSP_PATH"), str(_LOCAL_CHECKOUT)]
-    for candidate in candidates:
-        if candidate and (Path(candidate) / "server" / "out" / "cli.js").exists():
-            return Path(candidate)
-    return None
+def _live_daemon_url() -> str | None:
+    """HED_LSP_URL (or the default) when a daemon answers there, else None."""
+    url = os.environ.get("HED_LSP_URL") or get_settings().hed_lsp_url
+    try:
+        response = httpx.get(f"{url.rstrip('/')}/v1/schemas", timeout=3.0)
+    except httpx.HTTPError:
+        return None
+    return url if response.status_code == 200 else None
 
 
-@pytest.mark.skipif(
-    shutil.which("node") is None or _real_hed_lsp_root() is None,
-    reason="needs node and a built hed-lsp checkout (HED_LSP_PATH); CI checks the image instead",
-)
-def test_real_program_suggests_a_schema_tag(monkeypatch):
-    """The real hed-suggest, reached through HED_LSP_PATH, answers "button press"."""
-    root = _real_hed_lsp_root()
-    assert root is not None
-    monkeypatch.setenv("HED_LSP_PATH", str(root))
+@pytest.fixture
+def live_daemon(hed_lsp_url):
+    url = _live_daemon_url()
+    if url is None:
+        pytest.skip("no hed-lsp daemon answers at HED_LSP_URL")
+    return hed_lsp_url(url)
 
-    result = suggest_hed_tags.invoke({"search_terms": ["button press"], "top_n": 10})
 
-    assert "error" not in result, result
-    # "Press" is a tag HED 8.4.0 defines; the keyword map also returns some names it does not.
-    assert "Press" in result["button press"]
+@pytest.mark.network
+@pytest.mark.usefixtures("live_daemon")
+class TestRealDaemon:
+    def test_button_press_returns_a_standard_tag(self):
+        result = suggest_hed_tags.invoke({"search_terms": ["button press"], "top_n": 10})
+
+        assert "error" not in result, result
+        assert {"Button", "Press"} & set(result["button press"]), result
+
+    def test_library_schemas_return_prefixed_library_tags(self):
+        result = suggest_hed_tags.invoke(
+            {"search_terms": ["noun"], "library_schemas": ["la:lang_1.2.0"]}
+        )
+
+        assert "error" not in result, result
+        assert result["noun"], result
+        assert result["noun"][0].startswith("la:"), result
+
+    def test_a_blank_term_gets_an_empty_list_and_the_others_still_answer(self):
+        result = suggest_hed_tags.invoke({"search_terms": ["press", " "]})
+
+        assert "error" not in result, result
+        assert result[" "] == []
+        assert result["press"], result
