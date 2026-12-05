@@ -2,42 +2,6 @@
 # Compatible with HEDit deployment patterns
 # Port allocation: HEDit prod=38427, HEDit dev=38428, OSA prod=38528, OSA dev=38529
 
-# hed-suggest, the tag lookup behind the HED assistant's suggest_hed_tags tool
-# (src/assistants/hed/tools.py). It is the command-line program of hed-lsp's server
-# package, which is not published to npm, so it is built here at a pinned commit.
-# The lookup is a keyword search over the HED schema that ships inside hed-validator:
-# no network at run time and no model download. onnxruntime and sharp serve only the
-# optional --semantic mode, which the tool does not use, and are most of the install
-# (about 340 MB of 450 MB), so they are removed.
-#
-# --semantic cannot work in this image, so do not add it to the tool: with it the
-# program prints status lines to stdout ahead of the JSON, which breaks the tool's
-# parsing; onnxruntime is gone, so the model cannot load; and the 613 MB model
-# would download into /root/.cache, which is not a volume, on every new container.
-#
-# The Node tag floats on purpose: hed-validator needs Node 22 or newer, and a
-# rebuild should pick up Node patch releases (the Python base image floats too).
-# The hed-lsp commit and the lockfile are what pin the program itself.
-#
-# The last line of the RUN below is the build gate: it runs the program once and fails
-# the build unless "button press" returns `Press`, a tag in HED 8.4.0. Do not assert
-# `Button` there: it is the first keyword hit for "button", but it is not a tag in
-# 8.4.0. hed-lsp's keyword map is not filtered against the schema, so some suggestions
-# are not valid tags, and the HED assistant must still run validate_hed_string.
-FROM node:22-bookworm-slim AS hed-lsp
-ARG HED_LSP_REF=36447afb5e48bfecc45af0464b652614ba571414
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
-    && npm install -g pnpm@10.33.4 \
-    && git clone https://github.com/hed-standard/hed-lsp /opt/hed-lsp \
-    && cd /opt/hed-lsp && git checkout "$HED_LSP_REF" \
-    && pnpm install --frozen-lockfile --ignore-scripts --filter "hed-lsp-server..." \
-    && pnpm --filter hed-lsp-server exec tsc -b \
-    && rm -rf node_modules server/node_modules \
-    && pnpm install --frozen-lockfile --prod --ignore-scripts --filter "hed-lsp-server..." \
-    && rm -rf node_modules/.pnpm/onnxruntime-* node_modules/.pnpm/sharp@* node_modules/.pnpm/@img+sharp* \
-        .git client docs images server/src \
-    && node server/out/cli.js --json --top 10 "button press" | grep -q '"Press"'
-
 FROM python:3.12-slim-bookworm
 
 WORKDIR /app
@@ -79,12 +43,6 @@ COPY pyproject.toml uv.lock README.md ./
 # from /app/src on sys.path (see CMD), never from the installed distribution.
 RUN pip install uv && \
     UV_PROJECT_ENVIRONMENT=/usr/local uv sync --frozen --no-dev --extra server --no-install-project
-
-# hed-suggest and the Node that runs it (see the hed-lsp stage above). The tool finds
-# the program through HED_LSP_PATH.
-COPY --from=hed-lsp /usr/local/bin/node /usr/local/bin/node
-COPY --from=hed-lsp /opt/hed-lsp /opt/hed-lsp
-ENV HED_LSP_PATH=/opt/hed-lsp
 
 # Copy the rest of the application code
 COPY src/ ./src/
@@ -140,6 +98,11 @@ CMD ["uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "38528"]
 # Optional (for higher rate limits on paper sources):
 #   SEMANTIC_SCHOLAR_API_KEY - Semantic Scholar API key
 #   PUBMED_API_KEY          - PubMed/NCBI API key
+#
+# HED tag suggestions:
+#   HED_LSP_URL             - hed-lsp daemon behind suggest_hed_tags (default:
+#                             https://hedtools.org/hed-lsp; on hedtools,
+#                             http://hed-lsp:38530 over the Docker network hed-lsp)
 #
 # Knowledge sync:
 #   SYNC_ENABLED            - Master switch for auto sync (default: true).
