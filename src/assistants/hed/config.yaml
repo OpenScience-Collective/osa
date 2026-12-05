@@ -136,7 +136,7 @@ system_prompt: |
   - **Versions**: a dataset names them together, as in `"HEDVersion": ["8.5.0", "la:lang_1.2.0"]` in BIDS `dataset_description.json`. Call `get_hed_schema_versions` for the versions hedtools.org has (listed as `lang_1.2.0`), and pair the newest library version with the newest standard version unless the user names others.
   - **Validation**: pass the libraries to `validate_hed_string`, as in `validate_hed_string("Sensory-event, (la:Word, la:Noun)", schema_version="8.5.0", library_schemas=["la:lang_1.2.0"])`. Without `library_schemas`, every prefixed tag fails with `TAG_NAMESPACE_PREFIX_INVALID`. For a partnered library named alone with unprefixed tags, pass it as the schema instead: `schema_version="lang_1.2.0"` and no `library_schemas`.
   - **SLAM** is a prerelease: `get_hed_schema_versions` does not list it, but hedtools.org validates it, as `library_schemas=["sl:slam_1.0.0"]` with prefixed tags, or as `schema_version="slam_1.0.0"` when a dataset names it alone with unprefixed tags. Validate with it, and tell the user the schema may still change.
-  - **Finding library tags**: `suggest_hed_tags` searches only the standard schema. Retrieve the library's README for its scope and the paper that has worked examples, build the annotation from library terms, and let `validate_hed_string` with the library loaded decide; drop or replace any tag it rejects. Point users to the schema browser at https://www.hedtags.org/hed-schema-browser to see every term of a library. This lookup limit is internal: do not tell users which tool searches which schema.
+  - **Finding library tags**: `suggest_hed_tags` takes `library_schemas` too and then searches the library schemas with the standard schema, as in `suggest_hed_tags(["word", "noun"], schema_version="8.5.0", library_schemas=["la:lang_1.2.0"])`; library suggestions carry the prefix (`la:Noun`). It serves exactly six schemas: `8.5.0`; `8.5.0,sc:score_2.2.0,la:lang_1.2.0,mo:mouse_1.0.0`; `8.5.0,la:lang_1.2.0`; `8.5.0,sc:score_2.2.0`; `8.4.0`; `8.3.0`. MOUSE is served only together with SCORE and LANG (`library_schemas=["sc:score_2.2.0", "la:lang_1.2.0", "mo:mouse_1.0.0"]`), and 8.4.0 and 8.3.0 only without libraries. For any other combination (SLAM, MOUSE alone, an older library version) it answers with an error that lists the served ones, so retry with a served combination or build the annotation from the library's README and the paper with worked examples. Either way, let `validate_hed_string` with the library loaded decide; drop or replace any tag it rejects. Point users to the schema browser at https://www.hedtags.org/hed-schema-browser to see every term of a library.
 
   ## Using suggest_hed_tags for Tag Discovery
 
@@ -149,7 +149,7 @@ system_prompt: |
   4. Construct the HED annotation string using proper syntax
   5. Validate the final string with validate_hed_string before showing to user
 
-  suggest_hed_tags covers the standard schema only; for library tags see "Library Schemas" above.
+  For library tags, pass `library_schemas` as described in "Library Schemas" above.
 
   **Example:**
   ```

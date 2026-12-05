@@ -11,6 +11,45 @@ LOCK_FILE="/tmp/osa-dev-update.lock"
 # Dev uses DEV_ROOT_PATH, defaults to /osa-dev
 ROOT_PATH_OVERRIDE="${DEV_ROOT_PATH:-/osa-dev}"
 
+dev_log() {
+    echo "[$(date '+%Y-%m-%d %H:%M')] $*"
+}
+
+# suggest_hed_tags reaches the hed-lsp daemon over the Docker network `hed-lsp`
+# (HED_LSP_URL=http://hed-lsp:38530), which gives each container its own client address
+# for the daemon's rate limit. Without the network the tool uses HED_LSP_URL as set.
+# Then the daemon is probed from inside the new container, at the URL the app reads;
+# a failure is a loud warning, not a failed deploy.
+HED_LSP_PROBE='
+import sys
+import httpx
+from src.api.config import get_settings
+url = get_settings().hed_lsp_url.rstrip("/") + "/v1/health"
+try:
+    httpx.get(url, timeout=5.0).raise_for_status()
+except Exception as e:
+    print(f"WARNING: hed-lsp daemon did not answer at {url}: {e!r}")
+    sys.exit(1)
+print(f"hed-lsp daemon answers at {url}")
+'
+connect_hed_lsp_network() {
+    if docker network inspect hed-lsp > /dev/null 2>&1; then
+        if docker network connect hed-lsp "${CONTAINER_NAME}"; then
+            dev_log "Connected ${CONTAINER_NAME} to the hed-lsp network"
+        else
+            dev_log "WARNING: Could not connect ${CONTAINER_NAME} to the hed-lsp network"
+        fi
+    else
+        dev_log "WARNING: Docker network hed-lsp not found; ${CONTAINER_NAME} is not attached to it"
+    fi
+    if ! docker exec "${CONTAINER_NAME}" python -c "${HED_LSP_PROBE}"; then
+        dev_log "WARNING: ======================================================================"
+        dev_log "WARNING: ${CONTAINER_NAME} cannot reach the hed-lsp daemon at its HED_LSP_URL (see above);"
+        dev_log "WARNING: suggest_hed_tags will answer \"not available\" until it can. Deploy continues."
+        dev_log "WARNING: ======================================================================"
+    fi
+}
+
 # Prevent concurrent runs
 [ -f "$LOCK_FILE" ] && exit 0
 echo $$ > "$LOCK_FILE"
@@ -57,6 +96,7 @@ if [ "$RUNNING_ID" != "$NEW_ID" ]; then
         -e ROOT_PATH="${ROOT_PATH_OVERRIDE}" \
         -e OSA_DEPLOYMENT=develop \
         "$REGISTRY_IMAGE" > /dev/null
+    connect_hed_lsp_network
 
     echo "[$(date '+%Y-%m-%d %H:%M')] Dev updated: ${NEW_ID:7:12}"
 fi

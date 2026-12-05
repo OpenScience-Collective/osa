@@ -160,3 +160,33 @@ class TestEveryLaunchPathNamesItsDeployment:
     def test_compose_names_production(self) -> None:
         compose = yaml.safe_load((REPO_ROOT / "deploy" / "docker-compose.yml").read_text())
         assert "OSA_DEPLOYMENT=production" in compose["services"]["osa"]["environment"]
+
+
+_DEPLOY_SCRIPTS = sorted(
+    path.name for path in (REPO_ROOT / "deploy").glob("*.sh") if "docker run -d" in path.read_text()
+)
+
+
+class TestHedLspNetworkAttach:
+    """Every container a deploy script starts joins the hed-lsp network and probes the daemon.
+
+    suggest_hed_tags reaches the daemon at http://hed-lsp:38530 on hedtools; a script that
+    starts a container without the attach leaves the tool answering "not available".
+    """
+
+    def test_the_scripts_that_start_containers_are_found(self) -> None:
+        assert {"auto-update-dev.sh", "auto-update.sh", "deploy.sh"} <= set(_DEPLOY_SCRIPTS)
+
+    @pytest.mark.parametrize("script", _DEPLOY_SCRIPTS)
+    def test_every_docker_run_is_followed_by_the_attach(self, script: str) -> None:
+        text = (REPO_ROOT / "deploy" / script).read_text()
+        assert "docker network connect hed-lsp" in text
+        assert 'docker exec "${CONTAINER_NAME}" python -c "${HED_LSP_PROBE}"' in text
+        assert "/v1/health" in text
+        starts = [m.start() for m in re.finditer(r"docker run -d", text)]
+        for start, end in zip(starts, [*starts[1:], len(text)], strict=True):
+            following = text[start:end]
+            assert re.search(r"^\s*connect_hed_lsp_network\s*$", following, re.MULTILINE), (
+                f"{script}: the docker run -d at offset {start} is not followed by "
+                "connect_hed_lsp_network"
+            )
