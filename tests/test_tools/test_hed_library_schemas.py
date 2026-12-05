@@ -110,7 +110,7 @@ class TestLibraryValidation:
     def test_prerelease_slam_validates_with_its_prefix(self) -> None:
         valid = validate_hed_string.invoke(
             {
-                "hed_string": "Sensory-event",
+                "hed_string": "Sensory-event, sl:Nasion",
                 "schema_version": "8.5.0",
                 "library_schemas": ["sl:slam_1.0.0"],
             }
