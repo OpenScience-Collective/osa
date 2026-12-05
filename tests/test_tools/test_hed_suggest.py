@@ -92,6 +92,19 @@ class TestRetry:
         assert result["press"] == []
         assert result["flash"] == []
 
+    def test_a_second_429_is_not_retried_again(self, daemon_url):
+        busy = httpx.Response(
+            429, headers={"Retry-After": "1"}, json=_error_body("RATE_LIMITED", "slow down")
+        )
+        with respx.mock() as mock:
+            route = mock.post(daemon_url).mock(side_effect=[busy, busy, busy])
+            result = suggest_hed_tags.invoke({"search_terms": ["press"]})
+
+        assert route.call_count == 2
+        assert "busy" in result["error"]
+        assert _VALIDATE_INSTRUCTION in result["error"]
+        assert result["press"] == []
+
 
 class TestDaemonErrors:
     def test_unknown_schema_lists_the_served_specs(self, daemon_url):
@@ -116,6 +129,37 @@ class TestDaemonErrors:
             assert spec in result["error"]
         assert _VALIDATE_INSTRUCTION in result["error"]
         assert result["noun"] == []
+
+    def test_invalid_request_is_reported_as_refused_with_the_code(self, daemon_url):
+        with respx.mock() as mock:
+            mock.post(daemon_url).mock(
+                return_value=httpx.Response(
+                    400, json=_error_body("INVALID_REQUEST", "top must be an integer")
+                )
+            )
+            result = suggest_hed_tags.invoke({"search_terms": ["press"]})
+
+        assert "refused the request (INVALID_REQUEST: top must be an integer)" in result["error"]
+        assert result["press"] == []
+
+    @pytest.mark.parametrize(
+        "response",
+        [
+            httpx.Response(403, text="<html><title>403 Forbidden</title></html>"),
+            httpx.Response(500, json=_error_body("INTERNAL_ERROR", "internal error")),
+            httpx.Response(502, text="Bad Gateway"),
+            httpx.Response(404, text="not json"),
+        ],
+        ids=["403-html", "500-json", "502-text", "404-not-json"],
+    )
+    def test_a_proxy_or_server_failure_is_reported_as_not_available(self, daemon_url, response):
+        with respx.mock() as mock:
+            mock.post(daemon_url).mock(return_value=response)
+            result = suggest_hed_tags.invoke({"search_terms": ["press"]})
+
+        assert "not available" in result["error"], result
+        assert _VALIDATE_INSTRUCTION in result["error"]
+        assert result["press"] == []
 
     def test_timeout_returns_the_error_result(self, daemon_url):
         with respx.mock() as mock:
@@ -146,6 +190,15 @@ class TestWithoutTheDaemon:
 
         assert "Malformed library schema" in result["error"]
         assert result["noun"] == []
+
+    def test_more_than_50_terms_are_refused_before_any_request(self, hed_lsp_url):
+        hed_lsp_url(_CLOSED_URL)
+        terms = [f"term {i}" for i in range(51)]
+
+        result = suggest_hed_tags.invoke({"search_terms": terms})
+
+        assert "At most 50 search terms per call" in result["error"]
+        assert all(result[term] == [] for term in terms)
 
 
 def _live_daemon_url() -> str | None:
@@ -184,9 +237,18 @@ class TestRealDaemon:
         assert result["noun"], result
         assert result["noun"][0].startswith("la:"), result
 
-    def test_a_blank_term_gets_an_empty_list_and_the_others_still_answer(self):
+    def test_a_blank_term_is_named_in_the_error_and_the_others_still_answer(self):
+        """The daemon answers a blank query with INVALID_QUERY on its own item."""
         result = suggest_hed_tags.invoke({"search_terms": ["press", " "]})
 
-        assert "error" not in result, result
         assert result[" "] == []
         assert result["press"], result
+        assert "' ' (INVALID_QUERY)" in result["error"], result
+        assert _VALIDATE_INSTRUCTION in result["error"]
+
+    @pytest.mark.parametrize("top_n", [0, 99])
+    def test_top_n_outside_the_daemons_range_is_held_to_it(self, top_n):
+        result = suggest_hed_tags.invoke({"search_terms": ["press"], "top_n": top_n})
+
+        assert "error" not in result, result
+        assert 1 <= len(result["press"]) <= 50, result

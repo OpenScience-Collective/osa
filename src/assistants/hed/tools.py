@@ -203,6 +203,9 @@ _SUGGEST_TIMEOUT_S = 10.0
 # A 429 or 503 is retried once when the daemon asks for a wait this short or shorter;
 # a longer wait would stall the conversation, so the tool answers with an error instead.
 _MAX_RETRY_AFTER_S = 5
+# The daemon's limits on one request (hed-lsp docs/daemon.md, "POST /v1/suggest").
+_MAX_QUERIES = 50
+_MAX_TOP = 50
 _VALIDATE_INSTRUCTION = "You MUST use validate_hed_string to verify any tags you want to use."
 
 
@@ -214,7 +217,12 @@ def _suggest_error(message: str, search_terms: list[str]) -> dict[str, Any]:
 def _retry_after_seconds(response: httpx.Response) -> int | None:
     """The whole seconds of a Retry-After header, or None when it is absent or not a number."""
     value = response.headers.get("Retry-After", "").strip()
-    return int(value) if value.isdigit() else None
+    if not value.isdecimal():
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
 
 
 def _post_suggest(url: str, payload: dict[str, Any]) -> httpx.Response:
@@ -255,8 +263,10 @@ def suggest_hed_tags(
     one or two words work best ("press", "button press", "flash"); a sentence matches
     almost nothing.
 
-    The suggestions are candidates, not valid tags. Always check the final annotation
-    with validate_hed_string, with the same schema_version and library_schemas.
+    The suggestions are candidates, not valid tags. The keyword map is not checked
+    against the schema, so some suggestions are not tags in HED 8.5.0 (for example
+    "Button" and "Flash"). Always check the final annotation with validate_hed_string,
+    with the same schema_version and library_schemas.
 
     **Workflow**:
     1. User describes events in natural language (e.g., "button press", "visual flash")
@@ -267,7 +277,8 @@ def suggest_hed_tags(
     Args:
         search_terms: List of short search terms, one per concept
                      (e.g., ["button press", "visual stimulus", "response"]).
-        top_n: Maximum number of suggestions per term (default: 10, at most 50)
+                     At most 50 terms per call.
+        top_n: Maximum number of suggestions per term (default: 10; held to 1 to 50)
         schema_version: Standard HED schema version to search (default: "8.5.0").
         library_schemas: Library schemas to search with the standard schema, each as
             "<prefix>:<library>_<version>", for example ["la:lang_1.2.0"] or
@@ -278,7 +289,8 @@ def suggest_hed_tags(
     Returns:
         dict mapping each search term to a list of suggested HED tags.
         If the daemon is unavailable or refuses the request, includes an "error" key
-        with a message and empty lists for each term.
+        with a message and empty lists for each term. If only some terms fail, those
+        terms get empty lists and the "error" key names them.
 
     Example:
         >>> result = suggest_hed_tags(["button press"])
@@ -295,10 +307,16 @@ def suggest_hed_tags(
             '"<prefix>:<library>_<version>", for example "la:lang_1.2.0".',
             search_terms,
         )
+    if len(search_terms) > _MAX_QUERIES:
+        return _suggest_error(
+            f"At most {_MAX_QUERIES} search terms per call; split them into several calls.",
+            search_terms,
+        )
     spec = ",".join([schema_version.strip(), *libraries])
+    top = max(1, min(_MAX_TOP, top_n))
 
     url = f"{get_settings().hed_lsp_url.rstrip('/')}/v1/suggest"
-    payload = {"queries": list(search_terms), "schema": spec, "top": top_n}
+    payload = {"queries": list(search_terms), "schema": spec, "top": top}
 
     try:
         response = _post_suggest(url, payload)
@@ -328,6 +346,10 @@ def suggest_hed_tags(
             )
         if response.status_code in (429, 503):
             return _suggest_error("Tag suggestion tool is busy right now.", search_terms)
+        # A proxy's 403, a 5xx, or an answer that is not the daemon's JSON error means
+        # the daemon is not reachable as configured, not that it refused this request.
+        if response.status_code == 403 or response.status_code >= 500 or not error:
+            return _suggest_error("Tag suggestion tool is not available.", search_terms)
         return _suggest_error(
             f"Tag suggestion tool refused the request ({code}: {error.get('message', '')}).",
             search_terms,
@@ -336,14 +358,25 @@ def suggest_hed_tags(
     try:
         results = response.json()["results"]
         suggestions: dict[str, Any] = {term: [] for term in search_terms}
+        failed: list[str] = []
         for item in results:
-            if "error" in item:
-                continue
             term = search_terms[item["index"]]
+            if "error" in item:
+                code = item["error"].get("code", "unknown")
+                logger.warning(
+                    "hed-lsp daemon could not suggest for item %d: %s", item["index"], code
+                )
+                failed.append(f"{term!r} ({code})")
+                continue
             suggestions[term] = [s["tag"] for s in item.get("suggestions", [])]
-    except (ValueError, KeyError, TypeError, IndexError) as e:
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError) as e:
         logger.error("hed-lsp daemon returned an unexpected body: %s", e)
         return _suggest_error("Tag suggestion tool returned invalid data.", search_terms)
+    if failed:
+        suggestions["error"] = _suggest_error(
+            f"Tag suggestion failed for {', '.join(failed)}; those terms have no suggestions.",
+            [],
+        )["error"]
     return suggestions
 
 
