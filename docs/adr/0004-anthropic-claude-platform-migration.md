@@ -6,6 +6,7 @@ Date: 2026-09-19 (decision made 2026, epic #360 / PR #395 and phases
 ## Status
 
 Accepted.
+Superseded by [0018](0018-claude-on-amazon-bedrock.md) on where platform-funded Claude runs: it now runs on Amazon Bedrock, and the Claude Platform on AWS path is retired (kept selectable with `CLAUDE_BACKEND=claude_platform_aws`).
 Amended by [0014](0014-bedrock-models-alongside-claude.md): three non-Anthropic models are now also offered, served from Amazon Bedrock.
 The decision below is unchanged for Claude.
 Claude Sonnet 5.5 (`claude-sonnet-5-5`, issue #522) has since replaced Sonnet 5 as the offered Sonnet, at the same price.

@@ -1223,7 +1223,7 @@ class AgentConfig(BaseModel):
     model: str
     """Model identifier: one of the offered Claude models.
 
-    FAQ generation runs on the Claude Platform on AWS, so this must resolve
+    FAQ generation runs on Claude (on Amazon Bedrock), so this must resolve
     through ``MODEL_ALIASES`` to a Claude entry of ``OFFERED_MODELS``: the model
     class ``haiku`` or ``sonnet`` (or the id it is today). The ids a class used to
     be and OpenRouter-style ids such as "anthropic/claude-haiku-4.5" still resolve;
@@ -1234,7 +1234,7 @@ class AgentConfig(BaseModel):
     """Deprecated OpenRouter routing hint; ignored.
 
     This selected among OpenRouter's upstream hosts ('Anthropic',
-    'DeepInfra/FP8', 'Cerebras'). The Claude Platform on AWS has no routing
+    'DeepInfra/FP8', 'Cerebras'). Claude on Amazon Bedrock has no routing
     layer, so the field has no effect. It is still accepted so existing
     config.yaml files keep loading, and
     ``faq_summarizer._warn_if_provider_ignored`` logs a warning when one is
@@ -2454,7 +2454,7 @@ class CommunityConfig(BaseModel):
     """Environment variable name for community's own Anthropic API key.
 
     If specified, the assistant will use the key from this environment variable
-    instead of the platform key when routing to the Claude Platform on AWS.
+    instead of the platform key for Claude (the key goes to api.anthropic.com).
     Checked before ``openrouter_api_key_env_var`` (see ``_resolve_provider`` in
     src/api/routers/community.py). This allows per-community API key control
     for cost attribution and management.
@@ -2472,7 +2472,7 @@ class CommunityConfig(BaseModel):
     instead of the platform-level default. This allows per-community API key
     control for cost attribution and management. Only reached when
     ``anthropic_api_key_env_var`` is not set: a community can still fund
-    itself through OpenRouter instead of the Claude Platform on AWS.
+    itself through OpenRouter instead of the platform's Claude on Amazon Bedrock.
 
     Example:
         openrouter_api_key_env_var: "OPENROUTER_API_KEY_HED"
@@ -2542,8 +2542,8 @@ class CommunityConfig(BaseModel):
     """How much this community's assistant thinks: one level of a provider-neutral scale.
 
     ``none``, ``low``, ``medium``, ``high``, ``xhigh`` or ``max``, lowest to highest.
-    The same key works on every platform OSA calls (the Claude Platform on AWS, Amazon
-    Bedrock and OpenRouter): each turns it into its own request field, for every model
+    The same key works on every platform OSA calls (Claude's Messages API, the Amazon
+    Bedrock Converse API and OpenRouter): each turns it into its own request field, for every model
     that has reasoning levels, and respects the levels that model accepts. A level the
     model does not accept is not sent: it runs at the nearest one it does, lowered to
     the model's highest or raised to its lowest. The Claude models (Sonnet 5.5 and
@@ -2583,8 +2583,8 @@ class CommunityConfig(BaseModel):
 
     Selects among OpenRouter's upstream hosts, and so only has an effect on a
     request that goes through OpenRouter: a caller's own OpenRouter key, or
-    ``openrouter_api_key_env_var`` on this community. The Claude Platform on
-    AWS has no routing layer and ignores it.
+    ``openrouter_api_key_env_var`` on this community. Claude on Amazon Bedrock
+    has no routing layer and ignores it.
 
     Example:
         default_model_provider: "Cerebras"
@@ -2845,7 +2845,8 @@ class CommunityConfig(BaseModel):
           (``_select_model`` answers 400), but an OpenRouter-funded request for the
           same community silently falls back to a hardcoded default model.
         - A bare id that resolves to a Bedrock model. It runs from Bedrock only on a
-          deployment with both ``AWS_BEARER_TOKEN_BEDROCK`` and ``ANTHROPIC_API_KEY``;
+          deployment that pays for Claude itself (``Settings.serves_platform_claude``:
+          ``AWS_BEARER_TOKEN_BEDROCK`` by default) and has ``AWS_BEARER_TOKEN_BEDROCK``;
           the warning says what happens elsewhere.
         - A creator/model-name slug that is an offered model's OpenRouter slug
           (``openai/gpt-oss-120b``) but not an alias ``normalize_model`` resolves. The
@@ -2881,11 +2882,12 @@ class CommunityConfig(BaseModel):
         if resolved in BEDROCK_MODELS:
             warnings.warn(
                 f"default_model={self.default_model!r} is served from Amazon Bedrock, which "
-                "needs both AWS_BEARER_TOKEN_BEDROCK and ANTHROPIC_API_KEY on the "
-                "deployment. A request that names no model runs the deployment's Claude "
-                "default instead when ANTHROPIC_API_KEY is set but the Bedrock key is not "
-                "(an error is logged with this community's id). With no ANTHROPIC_API_KEY "
-                "it goes to OpenRouter whatever the Bedrock key: the model runs there under "
+                "needs AWS_BEARER_TOKEN_BEDROCK on the deployment (and ANTHROPIC_API_KEY "
+                "too with the retired CLAUDE_BACKEND=claude_platform_aws). On that backend "
+                "a request that names no model runs the deployment's Claude default instead "
+                "when ANTHROPIC_API_KEY is set but the Bedrock key is not (an error is "
+                "logged with this community's id). When the deployment cannot pay for "
+                "Claude it goes to OpenRouter whatever the Bedrock key: the model runs there under "
                 "its OpenRouter slug on OPENROUTER_API_KEY, or the request fails with "
                 "HTTP 500 when that is missing too. A caller's own Anthropic key with no "
                 "model named (the CLI, for one) also runs the Claude default, and a "

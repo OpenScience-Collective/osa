@@ -13,9 +13,10 @@ If you run OSA yourself, your own configuration decides the model provider, logg
   apart from the log lines described under [Server logs](#what-is-stored).
   It holds a conversation in memory for 24 hours after its last message so you can continue it;
   after that it cannot be continued, and it is removed at the next new chat in that community or on a restart.
-- The models run under zero data retention agreements:
-  the provider is not to store your prompts or the replies once it has answered,
-  apart from a short in-memory prompt cache, and is not to train on them.
+- The models run on Amazon Bedrock, which does not store your prompts or the replies once it has answered,
+  apart from a short in-memory prompt cache, and does not train on them.
+  Bedrock's own request logging is off, except for short periods when it is needed to debug a problem
+  (see [Debugging logs](#what-is-stored)).
 - Usage metrics record how each request was served (model, token counts, cost, timing, tool names, conversation id),
   never what was asked or answered.
   With "Share usage data" off in the Privacy choices dialog, a request's row keeps only the counts, costs and timing:
@@ -48,10 +49,9 @@ If you run OSA yourself, your own configuration decides the model provider, logg
    and keeps logs of the Worker's requests (request metadata such as the path, status and errors), not the text you send.
 2. **The OSA server** (`api.osc.earth`) builds the prompt, calls the model, and runs the community's tools.
 3. **The model provider.**
-   Claude models run on the Claude Platform on Amazon Web Services (AWS), Anthropic's own API billed through AWS.
-   Every community uses Claude by default.
-   If you choose GPT-6 Luna, Qwen3 Next or gpt-oss-120b in Settings, that model runs on Amazon Bedrock in US regions.
-   Both run under zero data retention agreements.
+   Every model the service pays for runs on Amazon Bedrock, Amazon Web Services' (AWS) model service, in US regions:
+   Claude, which every community uses by default, and GPT-6 Luna, Qwen3 Next or gpt-oss-120b if you choose one in Settings.
+   AWS does not store your prompts or the replies, and does not train on them.
    A provider may hold part of a prompt in memory (prompt caching), five minutes by default, so the next request is faster.
    If you enter your own key, the request goes to Anthropic or OpenRouter under your own agreement with them.
 4. **Community tools and your browser's downloads.**
@@ -105,6 +105,14 @@ A line about a failure can also hold what failed:
 the search words a lookup was running, the address of a page being read (the page you shared),
 and the error text a provider returned.
 Logs are kept on the server's disk.
+
+**Debugging logs, off by default.**
+Amazon Bedrock can log each request it serves, prompt and reply included, to OSA's own AWS account.
+This is off.
+When a problem can only be diagnosed from the requests themselves, the maintainers may turn it on for a limited period,
+only as long as the debugging needs.
+When it is done, logging is turned off again and the logs are deleted.
+They are read only by the OSA maintainers, only to fix that problem, and are never used for anything else.
 
 ## What stays in your browser
 

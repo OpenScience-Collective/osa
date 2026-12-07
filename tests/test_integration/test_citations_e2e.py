@@ -36,8 +36,8 @@ pytestmark = [
     pytest.mark.llm,
     pytest.mark.integration,
     pytest.mark.skipif(
-        not get_settings().anthropic_api_key,
-        reason="ANTHROPIC_API_KEY is not configured (server mode requires it)",
+        not get_settings().serves_platform_claude,
+        reason="The platform cannot pay for Claude: the key CLAUDE_BACKEND needs is not set",
     ),
 ]
 

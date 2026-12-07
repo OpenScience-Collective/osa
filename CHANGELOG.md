@@ -13,6 +13,25 @@ the version being released and start a new `[Unreleased]` section above it.
 
 ## [Unreleased]
 
+## [0.8.23] - 2026-12-07
+
+### Added
+
+- **HED assistant: library schemas (#778)**: `validate_hed_string` takes `library_schemas` (for example `["la:lang_1.2.0"]`) and sends `[schema_version, *libraries]` to hedtools.org, rejecting a malformed entry before the request; when hedtools.org cannot load a schema the tool returns its `error_msg` instead of "Unknown validation error", and the default standard schema is now 8.5.0.
+  The HED prompt gains a "Library Schemas" section (prefixes, partnered libraries, `HEDVersion` pairing, validating with libraries, SLAM as a prerelease), and the LANG, SCORE, SLAM and MOUSE READMEs are on-demand documents in the `library` category.
+
+### Changed
+
+- **HED: `suggest_hed_tags` asks the hed-lsp daemon, with library schemas (#782)**: the tool sends one `POST /v1/suggest` to the daemon at the new setting `HED_LSP_URL` (default `https://hedtools.org/hed-lsp`; on hedtools, `http://hed-lsp:38530` over the Docker network `hed-lsp`, which `deploy/deploy.sh`, `deploy/auto-update.sh` and `deploy/auto-update-dev.sh` now attach, then probe the daemon's `/v1/health` from inside the new container and warn loudly when it does not answer), with a 10 s timeout and one retry on 429 or 503 when `Retry-After` is at most 5 s; at most 50 terms per call, and `top_n` is held to 1 to 50.
+  It takes `library_schemas` as `validate_hed_string` does, so LANG, SCORE and MOUSE tags are suggested with their prefix. The daemon serves six schemas: `8.5.0`; `8.5.0,sc:score_2.2.0,la:lang_1.2.0,mo:mouse_1.0.0`; `8.5.0,la:lang_1.2.0`; `8.5.0,sc:score_2.2.0`; `8.4.0`; `8.3.0`; MOUSE only together with SCORE and LANG, and 8.4.0 and 8.3.0 without libraries. Any other combination returns an error that lists the served ones, and the HED prompt says so.
+  The image loses the `hed-lsp` build stage, Node, `/opt/hed-lsp` and `HED_LSP_PATH` (1.31 GB to 1.00 GB built locally), and the Docker CI job now checks that Node and `/opt/hed-lsp` stay out.
+  Tests: respx fixtures for 429, 503, 400 `UNKNOWN_SCHEMA` and a timeout, and `network` tests against a running daemon.
+- **Platform-funded Claude runs on Amazon Bedrock (#776)**: Claude Haiku 5.5 and Sonnet 5.5 are served from Bedrock on the platform's Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`), through the Anthropic Messages API, so native citations, prompt caching and thinking work as before. The Claude Platform on AWS path is retired but kept selectable with `CLAUDE_BACKEND=claude_platform_aws`; a caller's own Anthropic key still goes to api.anthropic.com. See ADR 0018.
+
+### Security
+
+- **api.osc.earth serves no files and lists no directory (#784)**: `deploy/apache-api.osc.earth.conf` gets an empty `DocumentRoot` (`/var/www/api-empty`, `Options None`); the host had fallen back to `/var/www/html` and listed it at `https://api.osc.earth/`, which now answers 403.
+
 ## [0.8.22] - 2026-11-13
 
 ### Added

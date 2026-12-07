@@ -1,15 +1,16 @@
-"""Unit tests for the Anthropic Claude Platform LLM integration.
+"""Unit tests for the Claude LLM integration (Amazon Bedrock, the retired Claude Platform, BYOK).
 
 No real API calls here: these tests assert real constructed ``ChatAnthropic``/
 ``CachingChatAnthropic`` objects and the real payload dicts produced by
 ``_get_request_payload``, never a mocked model standing in for API behavior.
 Live-endpoint behavior (thinking, tool calls, streaming against the real
-Claude Platform) is covered by tests/test_integration/test_anthropic_platform.py.
+Claude on Amazon Bedrock) is covered by tests/test_integration/test_anthropic_platform.py.
 """
 
 import inspect
 import json
 
+import anthropic
 import pytest
 from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -17,11 +18,14 @@ from langchain_core.tools import tool
 from pydantic import ValidationError
 
 from src.api.config import Settings
+from src.core.services.anthropic_endpoints import FIRST_PARTY_BASE_URL
 from src.core.services.anthropic_llm import (
     CACHE_TTLS,
     DEFAULT_MODEL,
     MODEL_ALIASES,
     OFFERED_MODELS,
+    BedrockChatAnthropic,
+    CachingBedrockChatAnthropic,
     CachingChatAnthropic,
     _validate_thinking,
     create_anthropic_llm,
@@ -39,6 +43,9 @@ def _settings(**overrides: object) -> Settings:
     values Settings would otherwise load from the worktree's .env file.
     """
     defaults: dict[str, object] = {
+        # The retired Claude Platform on AWS backend, which these credential tests
+        # are about; TestBedrockBackend covers the default (Claude on Bedrock).
+        "claude_backend": "claude_platform_aws",
         "anthropic_api_key": "test-server-key",
         "anthropic_base_url": "https://aws-anthropic.example.test",
         "anthropic_workspace_id": "wrkspc_test123",
@@ -656,3 +663,102 @@ class TestReplayingABedrockTurn:
         self._payload([HumanMessage(content="q"), turn, HumanMessage(content="next")])
         assert [b["type"] for b in turn.content] == ["reasoning_content", "text"]
         assert "citations" in turn.content[1]
+
+
+class TestBedrockBackend:
+    """Server mode with CLAUDE_BACKEND=bedrock, the default: Claude on Amazon Bedrock."""
+
+    @staticmethod
+    def _bedrock_settings(**overrides: object) -> Settings:
+        fields: dict[str, object] = {
+            "claude_backend": "bedrock",
+            "anthropic_api_key": None,
+            "anthropic_base_url": None,
+            "anthropic_workspace_id": None,
+            "bedrock_api_key": "test-bedrock-key",
+            "bedrock_region": "us-east-2",
+        }
+        return _settings(**{**fields, **overrides})
+
+    def test_bedrock_is_the_default_backend(self) -> None:
+        assert Settings.model_fields["claude_backend"].default == "bedrock"
+
+    def test_server_mode_builds_a_bedrock_model(self) -> None:
+        llm = create_anthropic_llm(settings=self._bedrock_settings())
+        assert isinstance(llm, CachingBedrockChatAnthropic)
+        plain = create_anthropic_llm(settings=self._bedrock_settings(), enable_caching=False)
+        assert type(plain) is BedrockChatAnthropic
+
+    def test_clients_are_anthropic_bedrock_on_the_bedrock_key_and_region(self) -> None:
+        llm = create_anthropic_llm(settings=self._bedrock_settings(), timeout=30.0)
+        for client in (llm._client, llm._async_client):
+            assert isinstance(client, (anthropic.AnthropicBedrock, anthropic.AsyncAnthropicBedrock))
+            assert client.api_key == "test-bedrock-key"
+            assert client.aws_region == "us-east-2"
+            assert client.timeout == 30.0
+
+    def test_the_key_is_not_in_the_models_repr(self) -> None:
+        llm = create_anthropic_llm(settings=self._bedrock_settings())
+        assert "test-bedrock-key" not in repr(llm)
+
+    @pytest.mark.parametrize("model", [HAIKU, SONNET])
+    def test_the_payload_names_the_us_inference_profile(self, model: str) -> None:
+        llm = create_anthropic_llm(model=model, settings=self._bedrock_settings())
+        payload = llm._get_request_payload([HumanMessage(content="hi")])
+        assert payload["model"] == f"us.anthropic.{model}"
+        # The first-party id stays on the model: costs and metrics are keyed on it.
+        assert llm.model == model
+
+    def test_the_payload_is_the_first_party_one_but_for_the_model(self) -> None:
+        messages = [SystemMessage(content="system prompt"), HumanMessage(content="hi")]
+        on_bedrock = create_anthropic_llm(settings=self._bedrock_settings(), cache_ttl="1h")
+        first_party = create_anthropic_llm(
+            api_key="sk-ant-caller", settings=self._bedrock_settings(), cache_ttl="1h"
+        )
+        bedrock_payload = on_bedrock._get_request_payload(messages)
+        first_party_payload = first_party._get_request_payload(messages)
+
+        assert bedrock_payload["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+        assert {**bedrock_payload, "model": first_party_payload["model"]} == first_party_payload
+
+    def test_missing_bedrock_key_raises(self) -> None:
+        settings = self._bedrock_settings()
+        settings.bedrock_api_key = None
+        with pytest.raises(RuntimeError, match="AWS_BEARER_TOKEN_BEDROCK"):
+            create_anthropic_llm(settings=settings)
+
+    def test_an_anthropic_key_does_not_stand_in_for_the_bedrock_key(self) -> None:
+        settings = self._bedrock_settings(anthropic_api_key="platform-anthropic-key")
+        settings.bedrock_api_key = None
+        assert not settings.serves_platform_claude
+        with pytest.raises(RuntimeError, match="AWS_BEARER_TOKEN_BEDROCK"):
+            create_anthropic_llm(settings=settings)
+
+    def test_byok_still_goes_to_the_first_party_api(self) -> None:
+        llm = create_anthropic_llm(api_key="sk-ant-caller", settings=self._bedrock_settings())
+        assert type(llm) is CachingChatAnthropic
+        assert llm.anthropic_api_url == FIRST_PARTY_BASE_URL
+        payload = llm._get_request_payload([HumanMessage(content="hi")])
+        assert payload["model"] == DEFAULT_MODEL
+
+    @pytest.mark.parametrize(
+        ("backend", "bedrock", "anthropic_key", "serves", "key_var"),
+        [
+            ("bedrock", "b", None, True, "AWS_BEARER_TOKEN_BEDROCK"),
+            ("bedrock", None, "a", False, "AWS_BEARER_TOKEN_BEDROCK"),
+            ("claude_platform_aws", None, "a", True, "ANTHROPIC_API_KEY"),
+            ("claude_platform_aws", "b", None, False, "ANTHROPIC_API_KEY"),
+        ],
+    )
+    def test_which_key_pays_for_platform_claude(
+        self, backend, bedrock, anthropic_key, serves, key_var
+    ) -> None:
+        settings = _settings(
+            claude_backend=backend,
+            anthropic_api_key=anthropic_key,
+            anthropic_base_url=None,
+            anthropic_workspace_id=None,
+            bedrock_api_key=bedrock,
+        )
+        assert settings.serves_platform_claude is serves
+        assert settings.platform_claude_key_var == key_var

@@ -716,8 +716,9 @@ jobs:
     name: Integration Tests
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # Manual only (Actions > Tests > Run workflow). These tests make paid calls to the Claude
-    # Platform, OpenRouter and Amazon Bedrock, so they never run on push or on pull requests.
+    # Manual only (Actions > Tests > Run workflow). These tests make paid calls to Amazon
+    # Bedrock (Claude included, ADR 0018) and OpenRouter, so they never run on push or on
+    # pull requests.
     if: github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v4
@@ -744,10 +745,12 @@ jobs:
         run: |
           # Presence only, never the values. A missing key makes its tests skip, which a
           # green run hides, so each one is named here. A run with none of them set would
-          # skip every live test and still pass, so that fails the job now. A base URL
-          # without a workspace ID stops the whole run at startup, so that pair fails it too.
+          # skip every live test and still pass, so that fails the job now. ANTHROPIC_API_KEY
+          # is not counted: with CLAUDE_BACKEND=bedrock (the default) it pays for nothing, and
+          # the Claude tests run on AWS_BEARER_TOKEN_BEDROCK. A base URL without a workspace
+          # ID stops the whole run at startup, so that pair fails it too.
           keys_set=0
-          for name in ANTHROPIC_API_KEY AWS_BEARER_TOKEN_BEDROCK OPENROUTER_API_KEY_FOR_TESTING; do
+          for name in AWS_BEARER_TOKEN_BEDROCK OPENROUTER_API_KEY_FOR_TESTING; do
             if [ -n "${!name}" ]; then
               echo "$name is set"
               keys_set=$((keys_set + 1))

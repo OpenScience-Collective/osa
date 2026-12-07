@@ -33,7 +33,7 @@ on:
       - main
       - develop
     # Only what the image is built from: deploy/Dockerfile COPYs src/, pyproject.toml,
-    # uv.lock and README.md (the hed-lsp stage clones a pinned commit), so a pull
+    # uv.lock and README.md, so a pull
     # request touching none of these builds the same image. Safe as a trigger-level
     # filter because no job here is a required check. Pushes and releases are not
     # filtered: a push build bakes in GIT_COMMIT, and releases must always build.
@@ -83,30 +83,19 @@ jobs:
         run: |
           docker build -t osa-test:ci -f ./deploy/Dockerfile --build-arg GIT_COMMIT=${{ github.sha }} .
 
-      # The HED assistant's suggest_hed_tags tool runs the hed-suggest program that the
-      # image's hed-lsp stage builds, and answers "not available" on every call when the
-      # program or Node is missing; nothing else notices (issue #595). The stage's own
-      # check runs the program in the Node image, not the final one, so a bad COPY, PATH
-      # or HED_LSP_PATH would pass it. This runs the real tool in the real image, with no
-      # network: the lookup is a keyword search over the schema bundled in hed-validator.
-      # "Press" is a tag HED 8.4.0 defines; the same assertion is in the Dockerfile.
-      - name: Smoke test - suggest_hed_tags in the image
+      # suggest_hed_tags asks the hed-lsp daemon at HED_LSP_URL (issue #782), so the
+      # image no longer carries Node or a hed-lsp build. This keeps them from coming back.
+      - name: Smoke test - no Node or hed-lsp in the image
         run: |
-          docker run --rm -i --network none osa-test:ci python - <<'PY'
-          from src.assistants.hed.tools import suggest_hed_tags
-
-          result = suggest_hed_tags.invoke({"search_terms": ["button press"], "top_n": 10})
-          print(result)
-          assert "error" not in result, result
-          assert "Press" in result["button press"], result
-          PY
+          docker run --rm osa-test:ci sh -c \
+            'if command -v node; then exit 1; fi; test ! -e /opt/hed-lsp && echo "no node, no /opt/hed-lsp"'
 
       - name: Smoke test - Start container
         run: |
           docker run -d --name osa-test \
             -p 38528:38528 \
             -e REQUIRE_API_AUTH=false \
-            -e ANTHROPIC_API_KEY=test-key-for-ci \
+            -e AWS_BEARER_TOKEN_BEDROCK=test-key-for-ci \
             osa-test:ci
 
       - name: Wait for container to be healthy

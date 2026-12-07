@@ -98,7 +98,7 @@ Users can pass their own API keys via HTTP headers:
 
 | Header | Provider |
 |--------|----------|
-| `X-Anthropic-API-Key` | Anthropic (Claude Platform); wins if both are sent |
+| `X-Anthropic-API-Key` | Anthropic (api.anthropic.com); wins if both are sent |
 | `X-OpenRouter-Key` | OpenRouter |
 
 Those two, and no others.
@@ -293,7 +293,7 @@ docker run -d \
   --name osa \
   -p 38528:38528 \
   -e API_KEYS=your-api-token \
-  -e ANTHROPIC_API_KEY=your-anthropic-key \
+  -e AWS_BEARER_TOKEN_BEDROCK=your-bedrock-api-key \
   ghcr.io/openscience-collective/osa:latest
 
 # Verify health
@@ -360,9 +360,18 @@ HOST=0.0.0.0
 # Security
 API_KEYS=your-backend-api-token
 
-# LLM Provider: Claude Platform on AWS (see .env.example for the full
-# ANTHROPIC_* set). OpenRouter remains a supported BYOK-only alternative.
-ANTHROPIC_API_KEY=your-anthropic-key
+# On the lab server these come from Infisical (osc, prod /osa/server) via
+# deploy/sync-env.sh; set them there, not in ~/osa/.env.
+# LLM Provider: Claude (and the other platform models) on Amazon Bedrock
+# (CLAUDE_BACKEND=bedrock, the default; see .env.example). OpenRouter remains
+# a supported BYOK-only alternative.
+AWS_BEARER_TOKEN_BEDROCK=your-bedrock-api-key
+
+# HED tag suggestions: the hed-lsp daemon (default https://hedtools.org/hed-lsp).
+# On hedtools it is http://hed-lsp:38530; every deploy script attaches the
+# container to the Docker network hed-lsp and logs a WARNING if it cannot.
+# Without that network, an internal URL leaves suggest_hed_tags unavailable.
+HED_LSP_URL=http://hed-lsp:38530
 ```
 
 **Worker (wrangler.toml secrets):**
@@ -426,7 +435,7 @@ docker logs -f osa
 - Tunnel: Free
 
 ### LLM API
-- Platform-funded traffic runs on the Claude Platform on AWS, billed to Open Science Collective
+- Platform-funded traffic runs on Amazon Bedrock (Claude included, ADR 0018), billed to Open Science Collective's AWS account
 - BYOK or community-funded OpenRouter requests: varies by model (see .context/research.md)
 
 **Estimated monthly cost for 10,000 requests: ~$1-5**

@@ -45,7 +45,7 @@ uv run pre-commit install
 
 ```bash
 # Set up your API key
-# Anthropic (what the platform itself runs on): https://platform.claude.com/settings/keys
+# Anthropic (your own key; the platform itself runs Claude on Amazon Bedrock): https://platform.claude.com/settings/keys
 # OpenRouter (still supported for BYOK): https://openrouter.ai/keys
 osa init
 
@@ -123,7 +123,7 @@ name: My Tool
 description: A research tool for neuroscience
 status: available
 
-# By default, every community runs on the shared Claude Platform key.
+# By default, every community runs on the platform's shared Amazon Bedrock key.
 # Optional: only set these if the community funds its own usage instead.
 # Set the named environment variable on your backend server.
 # anthropic_api_key_env_var: "ANTHROPIC_API_KEY_MY_TOOL"

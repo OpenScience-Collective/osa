@@ -720,6 +720,7 @@ class TestCommunityConfigOfferedModels:
         from src.api.config import get_settings
         from src.core.services.anthropic_llm import BEDROCK_MODELS
 
+        monkeypatch.setattr(get_settings(), "claude_backend", "claude_platform_aws")
         monkeypatch.setattr(get_settings(), "bedrock_api_key", "a-bedrock-key")
         monkeypatch.setattr(get_settings(), "anthropic_api_key", None)
 

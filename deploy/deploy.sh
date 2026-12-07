@@ -86,6 +86,41 @@ run_container() {
         "${REGISTRY_IMAGE}" || error_exit "Failed to start container"
 }
 
+# suggest_hed_tags reaches the hed-lsp daemon over the Docker network `hed-lsp`
+# (HED_LSP_URL=http://hed-lsp:38530), which gives each container its own client address
+# for the daemon's rate limit. Without the network the tool uses HED_LSP_URL as set.
+# Then the daemon is probed from inside the new container, at the URL the app reads;
+# a failure is a loud warning, not a failed deploy.
+HED_LSP_PROBE='
+import sys
+import httpx
+from src.api.config import get_settings
+url = get_settings().hed_lsp_url.rstrip("/") + "/v1/health"
+try:
+    httpx.get(url, timeout=5.0).raise_for_status()
+except Exception as e:
+    print(f"WARNING: hed-lsp daemon did not answer at {url}: {e!r}")
+    sys.exit(1)
+print(f"hed-lsp daemon answers at {url}")
+'
+connect_hed_lsp_network() {
+    if docker network inspect hed-lsp > /dev/null 2>&1; then
+        if docker network connect hed-lsp "${CONTAINER_NAME}"; then
+            echo "Connected ${CONTAINER_NAME} to the hed-lsp network"
+        else
+            echo "WARNING: Could not connect ${CONTAINER_NAME} to the hed-lsp network"
+        fi
+    else
+        echo "WARNING: Docker network hed-lsp not found; ${CONTAINER_NAME} is not attached to it"
+    fi
+    if ! docker exec "${CONTAINER_NAME}" python -c "${HED_LSP_PROBE}"; then
+        echo "WARNING: ======================================================================"
+        echo "WARNING: ${CONTAINER_NAME} cannot reach the hed-lsp daemon at its HED_LSP_URL (see above);"
+        echo "WARNING: suggest_hed_tags will answer \"not available\" until it can. Deploy continues."
+        echo "WARNING: ======================================================================"
+    fi
+}
+
 wait_for_health() {
     echo "Waiting for container to be healthy..."
     for i in {1..30}; do
@@ -113,6 +148,7 @@ sync_env
 pull_image
 stop_existing_container
 run_container
+connect_hed_lsp_network
 sleep 3
 wait_for_health
 
