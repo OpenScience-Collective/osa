@@ -366,6 +366,12 @@ API_KEYS=your-backend-api-token
 # (CLAUDE_BACKEND=bedrock, the default; see .env.example). OpenRouter remains
 # a supported BYOK-only alternative.
 AWS_BEARER_TOKEN_BEDROCK=your-bedrock-api-key
+
+# HED tag suggestions: the hed-lsp daemon (default https://hedtools.org/hed-lsp).
+# On hedtools it is http://hed-lsp:38530; every deploy script attaches the
+# container to the Docker network hed-lsp and logs a WARNING if it cannot.
+# Without that network, an internal URL leaves suggest_hed_tags unavailable.
+HED_LSP_URL=http://hed-lsp:38530
 ```
 
 **Worker (wrangler.toml secrets):**

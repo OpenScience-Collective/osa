@@ -45,3 +45,4 @@ A caller's own Anthropic key and a community's own key (`anthropic_api_key_env_v
   It was turned on on 2026-10-06 (issue #578) for debugging; whether to keep it is a separate decision.
 - A new Claude generation needs Bedrock to carry it under a `us.anthropic.` profile before it can be offered.
 - The retired path is kept so the move can be undone by setting one variable, at the cost of code that is not exercised in production.
+- A rollback to an image older than 0.8.23 (`deploy/auto-update.sh --rollback`) returns platform Claude to the Claude Platform on AWS path, using whatever `ANTHROPIC_*` values Infisical still holds; with none left, that image serves no platform Claude.
