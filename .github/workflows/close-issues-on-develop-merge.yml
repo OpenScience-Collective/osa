@@ -15,10 +15,13 @@ name: Close issues on merge into develop
 # GitHub blocks by default in public repositories since 2026-12-02 (issue #781);
 # `pull_request` would not do, because its token is read-only for a fork.
 #
-# Security: only someone with write access can push to develop, and nothing from the
-# pull request is checked out or executed. Only its number and body are read, through
-# the API into shell variables, never through ${{ }} interpolation into the script.
-# Like GitHub's own keywords, the body can name any issue in this repository.
+# Security: a push to develop comes from someone with write access or from the App
+# that merges for community maintainers (community-admin-pr-merge.yml), and nothing
+# from the pull request is checked out or executed. Only its number and body are read,
+# through the API into shell variables, never through ${{ }} interpolation into the
+# script. The body is read after the merge, so its author can still edit it, and like
+# GitHub's own keywords it can name any issue in this repository; the most that does
+# is close an issue, which can be reopened.
 #
 # A merge commit whose message carries a CI skip marker starts no workflow, this one
 # included; close the issue by hand then.
@@ -45,12 +48,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           MERGE_SHA: ${{ github.sha }}
+          MERGE_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
           set -uo pipefail
           err="$RUNNER_TEMP/gh-error.txt"
+          case "$MERGE_MESSAGE" in
+            "Bump version to "*)
+              echo "A version bump; no pull request to look up."
+              exit 0
+              ;;
+          esac
           # The pull request whose merge made this commit. GitHub can list it a moment
-          # after the push, so an empty answer is asked again; a commit that no pull
-          # request made (a version bump) has none.
+          # after the push, so an empty answer is asked again.
           PR_NUMBER=""
           for wait in 0 5 15; do
             sleep "$wait"
@@ -67,7 +76,7 @@ jobs:
             exit 1
           fi
           if [ -z "$PR_NUMBER" ]; then
-            echo "No pull request merged as ${MERGE_SHA}."
+            echo "::warning::Found no pull request merged as ${MERGE_SHA}; if there was one, close its issues by hand."
             exit 0
           fi
           if ! PR_BODY=$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" --jq '.body // ""' 2>"$err"); then
