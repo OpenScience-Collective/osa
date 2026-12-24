@@ -1573,9 +1573,12 @@ class TestCommunityConfig:
         with pytest.raises(ValidationError, match="at most"):
             CommunityConfig(**base, referral="x" * (MAX_REFERRAL + 1))
 
-    @pytest.mark.parametrize("referral", ["", "   ", "two\nlines", "two\r\nlines"])
-    def test_rejects_blank_or_multi_line_referral(self, referral: str) -> None:
-        """Should reject a referral that is blank or spans lines."""
+    @pytest.mark.parametrize(
+        "referral",
+        ["", "   ", "\u200b", "two\nlines", "two\r\nlines", "See [this](https://example.org)."],
+    )
+    def test_rejects_unusable_referral(self, referral: str) -> None:
+        """Should reject a referral that shows nothing, spans lines or holds a link."""
         with pytest.raises(ValidationError, match="referral must"):
             CommunityConfig(id="test", name="Test", description="Test", referral=referral)
 
