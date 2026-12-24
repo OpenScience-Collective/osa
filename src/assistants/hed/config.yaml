@@ -4,6 +4,8 @@
 id: hed
 name: HED (Hierarchical Event Descriptors)
 description: Event annotation standard for neuroimaging research
+# What the other assistants' prompts say a reader can get here (one line, 200 characters at most)
+referral: "Event annotation with HED tags: finding, writing and validating HED strings, HED in BIDS events files and sidecars, and the HED library schemas."
 status: available
 
 # External links for dashboard and discovery

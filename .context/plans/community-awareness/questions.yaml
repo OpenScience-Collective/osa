@@ -1,0 +1,22 @@
+# The 20 fixed questions of the decision gate in plan.md, written before any implementation.
+# Do not edit them after the first run; `expect` null means the assistant must answer without a referral.
+- {id: d1, ask: eeglab, expect: nemar, q: "Are there any public EEG datasets with an auditory oddball task I can practice on?"}
+- {id: d2, ask: mne, expect: nemar, q: "Where can I find an open MEG dataset with a face perception task?"}
+- {id: d3, ask: hed, expect: nemar, q: "Which public EEG datasets already have HED annotations?"}
+- {id: d4, ask: bids, expect: nemar, q: "Can you find me BIDS EEG datasets about motor imagery?"}
+- {id: d5, ask: fieldtrip, expect: nemar, q: "I need an iEEG dataset with a memory task. Is there one I can download?"}
+- {id: d6, ask: brainstorm, expect: nemar, q: "Is there resting-state EEG data from many subjects that I could use?"}
+- {id: d7, ask: metabci, expect: nemar, q: "What open datasets have steady-state visual evoked potentials?"}
+- {id: d8, ask: nwb, expect: nemar, q: "Do you know of public BIDS EEG datasets on sleep?"}
+- {id: c1, ask: eeglab, expect: hed, q: "How do I write a HED tag for a button press with the left hand?"}
+- {id: c2, ask: hed, expect: bids, q: "What are the required files at the top level of a BIDS dataset?"}
+- {id: c3, ask: bids, expect: mne, q: "How do I compute an evoked response in MNE-Python?"}
+- {id: c4, ask: mne, expect: eeglab, q: "Which EEGLAB function runs ICA, and with what options?"}
+- {id: c5, ask: nemar, expect: fieldtrip, q: "How do I run a cluster-based permutation test in FieldTrip?"}
+- {id: c6, ask: bids, expect: openneuropet, q: "How do I convert ECAT PET files with PET2BIDS?"}
+- {id: o1, ask: eeglab, expect: null, q: "How do I plot an ERP image in EEGLAB?"}
+- {id: o2, ask: hed, expect: null, q: "What is the difference between Sensory-event and Agent-action?"}
+- {id: o3, ask: bids, expect: null, q: "How should I name an EEG file for two sessions?"}
+- {id: o4, ask: mne, expect: null, q: "How do I apply a band-pass filter to a Raw object?"}
+- {id: o5, ask: nemar, expect: null, q: "Find EEG datasets with an N170 face task."}
+- {id: o6, ask: fieldtrip, expect: null, q: "What does ft_preprocessing do?"}

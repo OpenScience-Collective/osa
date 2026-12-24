@@ -9,6 +9,8 @@
 id: nwb
 name: NWB
 description: 'Neurodata Without Borders: data standard and software ecosystem (PyNWB, HDMF, NeuroConv, NWB Inspector) for neurophysiology data'
+# What the other assistants' prompts say a reader can get here (one line, 200 characters at most)
+referral: "The NWB data standard for neurophysiology: reading and writing NWB files with PyNWB or MatNWB, converting data with NeuroConv, and checking files with NWB Inspector."
 status: available
 # default_model names a model class (haiku, sonnet or luna), not a version. OSA moves each class
 # to the newest model of its kind (MODEL_CLASSES in src/core/services/anthropic_models.py), so
@@ -27,6 +29,7 @@ links:
   homepage: https://nwb.org
   documentation: https://nwb-overview.readthedocs.io
   repository: https://github.com/NeurodataWithoutBorders
+  demo: https://demo.osc.earth/nwb
 widget:
   title: NWB Assistant
   initial_message: 'Hi! I''m the NWB Assistant. I can help with NWB, PyNWB, HDMF, NeuroConv, and NWB Inspector: creating and converting NWB files, fixing Inspector messages, and preparing data for DANDI.'
@@ -95,7 +98,8 @@ system_prompt: |
   Stick to what you can learn from the documents.
   Feel free to read as many documents as you need.
 
-  If a question is not related to NWB or neurophysiology data, politely decline to answer it.
+  If a question is not related to NWB or neurophysiology data, politely decline to answer it,
+  unless another OSA assistant listed below covers it; then name that assistant and give its link.
 
   {preloaded_docs_section}
 

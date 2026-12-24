@@ -4,6 +4,8 @@
 id: openneuropet
 name: OpenNeuroPET Assistant
 description: Technical support and documentation access for Open and Reproducible tools in PET imaging
+# What the other assistants' prompts say a reader can get here (one line, 200 characters at most)
+referral: "PET imaging tools: converting DICOM or ECAT files to BIDS with PET2BIDS, preprocessing with PETPrep, blood data, and kinetic modeling."
 status: available
 
 # default_model names a model class (haiku, sonnet or luna), not a version. OSA moves each class
@@ -18,6 +20,7 @@ default_model: haiku
 links:
   homepage: https://openneuropet.github.io/
   repository: https://github.com/openneuropet/
+  demo: https://demo.osc.earth/openneuropet
 
 # CORS origins for widget embedding
 cors_origins:

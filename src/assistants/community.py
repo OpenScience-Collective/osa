@@ -21,9 +21,11 @@ from typing import TYPE_CHECKING, Any, Literal, get_args
 from langchain_core.tools import BaseTool, StructuredTool, tool
 
 from src.agents.base import ToolAgent
+from src.assistants.registry import AssistantInfo, registry
 from src.core.config.community import (
     EXECUTE_CODE_TOOL_NAME,
     GET_PROCEDURE_TOOL_NAME,
+    MAX_REFERRAL,
     PROPOSE_PLAN_TOOL_NAME,
     CommunityConfig,
     Tier,
@@ -127,6 +129,39 @@ and explore further.
 
 {additional_instructions}
 """
+
+
+def referral_link(info: AssistantInfo) -> tuple[str, str] | None:
+    """The label and URL the other assistants give a reader for this community.
+
+    The assistant's own page (``links.demo``) when it has one, else the community's
+    homepage, labeled as the project website because no assistant is promised there.
+    None when it has neither.
+    """
+    links = info.community_config.links if info.community_config else None
+    if links and links.demo:
+        return "Assistant page", str(links.demo)
+    if links and links.homepage:
+        return "Project website", str(links.homepage)
+    return None
+
+
+def _shorten(text: str, limit: int) -> str:
+    """The text on one line, cut at the last word boundary within ``limit`` characters."""
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return text
+    # A first word longer than the limit has no boundary to cut at, hence the last slice.
+    return text[: limit + 1].rsplit(" ", 1)[0][:limit]
+
+
+def _format_referral_line(info: AssistantInfo) -> str:
+    """One community's line in the other assistants' prompts: name, what it covers, link."""
+    config = info.community_config
+    text = (config.referral if config else None) or _shorten(info.description, MAX_REFERRAL)
+    line = f"- **{info.name}**: {text}"
+    link = referral_link(info)
+    return f"{line} [{link[0]}]({link[1]})" if link else line
 
 
 def _create_fetch_current_page_tool(page_url: str, citations: bool = False) -> BaseTool:
@@ -793,6 +828,31 @@ class CommunityAssistant(ToolAgent):
             f"{listed}\n\n{rule}"
         )
 
+    def _format_other_assistants_section(self) -> str:
+        """The ``## Other OSA assistants`` list and the rule for referring a reader, or "".
+
+        One line per available community other than this one, in registry order, so the
+        text is the same on every request and stays cacheable.
+        """
+        lines = [
+            _format_referral_line(info)
+            for info in registry.list_available()
+            if info.id != self.config.id
+        ]
+        if not lines:
+            return ""
+        return (
+            "## Other OSA assistants\n\n"
+            "These are separate assistants for other communities. You cannot call them.\n\n"
+            + "\n".join(lines)
+            + "\n\n"
+            "Answer the part of a question that you cover. For a part that another assistant "
+            "covers better, do not answer from memory: say in one sentence which assistant to "
+            "ask and give its link from this list. Never name a dataset from memory, and never "
+            "invent a dataset, an identifier or a link. Do not refer the reader for a question "
+            "you cover."
+        )
+
     def _format_citation_fallback_section(self) -> str:
         """Instruction added only when tools return plain strings (``citations=False``).
 
@@ -859,6 +919,7 @@ class CommunityAssistant(ToolAgent):
                 citation_fallback_section,
                 self._format_model_instructions_section(),
                 self._format_procedures_section(),
+                self._format_other_assistants_section(),
                 additional_instructions,
             )
             if section

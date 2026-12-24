@@ -2292,6 +2292,10 @@ def read_procedure_documents(
     return texts
 
 
+MAX_REFERRAL = 200
+"""Most characters a community's ``referral`` line may hold; it is in every other prompt."""
+
+
 class CommunityConfig(BaseModel):
     """Configuration for a single research community assistant.
 
@@ -2309,6 +2313,14 @@ class CommunityConfig(BaseModel):
 
     description: str
     """Short description of the community/tool."""
+
+    referral: str | None = None
+    """What a reader can get from this assistant, one line of at most 200 characters.
+
+    Every other assistant's system prompt lists it under "Other OSA assistants", so that
+    assistant knows when to send a reader here. When it is unset, ``description`` is used,
+    cut to the same length.
+    """
 
     status: Literal["available", "beta", "coming_soon"] = "available"
     """Availability status of the assistant."""
@@ -2347,6 +2359,26 @@ class CommunityConfig(BaseModel):
         if not id_pattern.match(v):
             raise ValueError(f"Community ID must be kebab-case (lowercase, hyphens): {v}")
 
+        return v
+
+    @field_validator("referral")
+    @classmethod
+    def validate_referral(cls, v: str | None) -> str | None:
+        """Strip whitespace; require one visible line of at most ``MAX_REFERRAL`` characters.
+
+        A markdown link is refused because the platform adds the community's link itself.
+        """
+        if v is None:
+            return None
+        v = v.strip()
+        if not any(ch.isprintable() and not ch.isspace() for ch in v):
+            raise ValueError("referral must not be empty; leave it out to use the description")
+        if len(v.splitlines()) > 1:
+            raise ValueError("referral must be one line")
+        if "](" in v:
+            raise ValueError("referral must not contain a markdown link; set links.demo instead")
+        if len(v) > MAX_REFERRAL:
+            raise ValueError(f"referral must be at most {MAX_REFERRAL} characters, got {len(v)}")
         return v
 
     documentation: list[DocSource] = Field(default_factory=list)
