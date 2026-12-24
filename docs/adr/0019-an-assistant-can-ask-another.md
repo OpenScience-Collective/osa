@@ -56,10 +56,10 @@ One tool, `ask_community(community_id, question)`, builds the named assistant, r
 
 - A new community can be asked by all the others with no change to them.
 - One reply can cost up to three assistants' runs, all on the calling community's budget.
-- Rows per community count runs, not readers' requests: a peer run adds to `total_requests` and to the community's tool counts, as a handover's `:quick` row already does.
+- Rows per community count runs, not readers' requests: a peer run adds to `total_requests` and to the community's tool counts, as a handover's `:quick` row already does, and one that failed or ran out of time adds to its error rate.
 - The tokens of a model call that is stopped part way are not known, because providers report them at the end.
   The row says how many calls that was, and the reader's usage is marked `partial`.
 - A thread that is waiting on the network when its peer is stopped (a document, an MCP server's tool list, a provider that sends nothing) ends when that request does; its result is dropped.
 - The reader waits up to 45 s for each call, two at most.
-  The widget shows the tool's name until it has a better label (phase A3 of the plan).
+  The widget says "Working..." until it has a better label (phase A3 of the plan).
 - A reply that runs code in the browser is several runs, each with its own two calls.
