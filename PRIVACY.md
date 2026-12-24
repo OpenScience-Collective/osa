@@ -76,7 +76,7 @@ a restart or a busy server clears it sooner.
 Figures are not kept, and the conversation is never written to disk.
 
 **On the OSA server, on disk: usage metrics.**
-One row per request, and one for each other assistant that was asked, which says which one it was.
+One row per request, and one more for each other assistant that was asked, which names that assistant.
 A row holds:
 the time, the community, the endpoint, the model, token counts, the estimated cost,
 the names of the tools used, the status, the duration,
@@ -86,7 +86,7 @@ and, unless you turned off "Share usage data", the conversation id, and the id o
 With that choice off, a request's row still holds the counts, the estimated cost, the tier and the timing,
 so budgets add up, but it has no conversation id, no tool names and no trace id,
 and no trace of the request is made.
-The row of another assistant that was asked follows the same rule, and does not say which one it was.
+The row of another assistant that was asked follows the same rule, and does not name that assistant.
 The dataset a page names is still sent with the question, as the table says.
 Your thumbs and comments are still received, but with usage sharing off they are not attached to a trace.
 No usage-metrics row holds your question, the reply, the page's address or your IP address.
