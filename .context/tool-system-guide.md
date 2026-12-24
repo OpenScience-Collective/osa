@@ -1048,3 +1048,31 @@ export const execute = async (params: QueryParams) => {
 - Custom views for better UX
 
 **Remember**: The worker doesn't know about individual tools - it just validates the system message (which includes tool descriptions) and proxies the AI's tool call requests back to the client for execution.
+
+## OSA: Asking Another Assistant (`ask_community`)
+
+The guide above is about QP. This section is about a server-side tool of OSA itself; the reasons are in `docs/adr/0019-an-assistant-can-ask-another.md`.
+
+With `ASK_COMMUNITY_ENABLED=true`, every assistant gets `ask_community(community_id, question)`, and the "Other OSA assistants" section of its prompt says to call it and gives each community's id.
+Off (the default), there is no tool and the prompt only refers the reader.
+
+| Part | Where |
+| --- | --- |
+| The tool, its limits, the isolation, the shape of the result | `src/tools/peers.py` |
+| Running a peer on the request's credential and model (`_create_peer_tool`) | `src/api/routers/community.py` |
+| Accounting: one metrics row per peer run, and the usage the reader sees (`PeerLedger`) | `src/api/routers/community.py` |
+| The prompt section | `_format_other_assistants_section` in `src/assistants/community.py` |
+
+What to know before changing it:
+
+- **Bind it through `create_community_assistant(peer_ledger=...)`.**
+  Without a ledger there is no tool, so a new caller cannot spend on peers without accounting for them.
+- **A tool belongs to one run.**
+  It counts its two calls itself.
+- **A peer runs in an empty context.**
+  A context variable that a server tool reads is unset there, unless `_create_peer_tool` hands it over, as it does for the database mirror.
+- **Keep the question and the answer out of logs and rows.**
+- **Limits are constants in `src/tools/peers.py`**: `PEER_TIMEOUT_S` must stay below the widget's 60 s, and `PEER_RECURSION_LIMIT` is one more than the steps a peer may use.
+
+Tests: `tests/test_tools/test_peers.py` (the tool alone) and `tests/test_api/test_ask_community.py` (real assistants, graphs and router).
+The live check is `tests/live/ask_referrals.py --ask`.

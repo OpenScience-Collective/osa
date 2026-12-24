@@ -18,6 +18,9 @@ the version being released and start a new `[Unreleased]` section above it.
 - **Every assistant knows what the others cover (#790)**: each system prompt gains an "Other OSA assistants" section, built from the registry, with one line and a link per other available community and a short rule for when to refer a reader.
   The line is the community's new optional `referral` field (one line, 200 characters at most), or its `description`; the link is its assistant page, or its project website when it has none.
   The NWB assistant, which declines unrelated questions, now names the assistant that covers one.
+- **An assistant can ask another community's assistant (#792)**: with the new setting `ASK_COMMUNITY_ENABLED` (off by default), every assistant has a tool, `ask_community(community_id, question)`, that runs another community's assistant once and returns its answer with its sources, all citable.
+  The peer runs on the asking request's key and model, sees the question only, and cannot ask further; at most two calls per run, 45 s each, and none of its text reaches the reader directly.
+  Each peer run has its own metrics row under the calling community (`<request id>:peer:<community id>`), and the usage a reader sees includes it. See ADR 0019.
 
 ## [0.8.23] - 2026-12-07
 
