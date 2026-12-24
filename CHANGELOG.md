@@ -19,6 +19,11 @@ the version being released and start a new `[Unreleased]` section above it.
   The line is the community's new optional `referral` field (one line, 200 characters at most), or its `description`; the link is its assistant page, or its project website when it has none.
   The NWB assistant, which declines unrelated questions, now names the assistant that covers one.
 
+### Fixed
+
+- **Issues close again when their pull request merges into develop (#781)**: GitHub blocks `pull_request_target` by default in public repositories since 2026-12-02, so the workflow failed to start on every merge.
+  It now runs on the push to `develop` and looks up the merged pull request.
+
 ## [0.8.23] - 2026-12-07
 
 ### Added

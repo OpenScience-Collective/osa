@@ -10,38 +10,70 @@ name: Close issues on merge into develop
 # develop. A feature pull request should not name its epic, so an epic stays
 # open until its children close and someone closes it.
 #
-# Security: `pull_request_target` runs in the base-repo context with a token that
-# can write issues, so nothing from the pull request is checked out or executed.
-# Only the pull request's number and body are read, and the body reaches the shell
-# through an environment variable, never through ${{ }} interpolation into the
-# script. Only a merged pull request counts, so someone with write access merged
-# it; like GitHub's own keywords, its body can name any issue in this repository.
+# Trigger: a push to develop, which is what a merge is. The pull request is then
+# looked up from the pushed commit. This used to run on `pull_request_target`, which
+# GitHub blocks by default in public repositories since 2026-12-02 (issue #781);
+# `pull_request` would not do, because its token is read-only for a fork.
+#
+# Security: only someone with write access can push to develop, and nothing from the
+# pull request is checked out or executed. Only its number and body are read, through
+# the API into shell variables, never through ${{ }} interpolation into the script.
+# Like GitHub's own keywords, the body can name any issue in this repository.
+#
+# A merge commit whose message carries a CI skip marker starts no workflow, this one
+# included; close the issue by hand then.
 
 on:
-  pull_request_target:
-    types: [closed]
+  push:
     branches: [develop]
 
 permissions:
   issues: write
+  pull-requests: read
+  contents: read
 
 jobs:
   close:
-    if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
-      group: close-issues-${{ github.event.pull_request.number }}
+      group: close-issues-${{ github.sha }}
       cancel-in-progress: false
     steps:
       - name: Close the issues the pull request names
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_BODY: ${{ github.event.pull_request.body }}
+          MERGE_SHA: ${{ github.sha }}
         run: |
           set -uo pipefail
+          err="$RUNNER_TEMP/gh-error.txt"
+          # The pull request whose merge made this commit. GitHub can list it a moment
+          # after the push, so an empty answer is asked again; a commit that no pull
+          # request made (a version bump) has none.
+          PR_NUMBER=""
+          for wait in 0 5 15; do
+            sleep "$wait"
+            if ! PR_NUMBER=$(gh api "repos/${GH_REPO}/commits/${MERGE_SHA}/pulls" \
+                --jq "[.[] | select(.merged_at != null and .base.ref == \"develop\" and .merge_commit_sha == \"${MERGE_SHA}\")][0].number // empty" 2>"$err"); then
+              echo "::warning::Could not look up the pull request: $(cat "$err")"
+              PR_NUMBER="unknown"
+              continue
+            fi
+            [ -n "$PR_NUMBER" ] && break
+          done
+          if [ "$PR_NUMBER" = "unknown" ]; then
+            echo "::error::Could not look up the pull request of ${MERGE_SHA}."
+            exit 1
+          fi
+          if [ -z "$PR_NUMBER" ]; then
+            echo "No pull request merged as ${MERGE_SHA}."
+            exit 0
+          fi
+          if ! PR_BODY=$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" --jq '.body // ""' 2>"$err"); then
+            echo "::error::Could not read pull request #${PR_NUMBER}: $(cat "$err")"
+            exit 1
+          fi
           # Code is an example, not an instruction: a one-line triple-backtick span,
           # fenced blocks (``` or ~~~) and inline code are replaced or dropped (a span
           # becomes a word, so a keyword before it is not joined to a number after
@@ -59,7 +91,6 @@ jobs:
             exit 0
           fi
           failed=0
-          err="$RUNNER_TEMP/gh-error.txt"
           for number in $numbers; do
             if [ "$number" = "$PR_NUMBER" ]; then
               continue
