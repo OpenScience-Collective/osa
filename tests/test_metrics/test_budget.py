@@ -1,15 +1,35 @@
 """Tests for budget checking."""
 
+import asyncio
+import logging
+import sqlite3
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+
 import pytest
 
 from src.core.config.community import BudgetConfig
-from src.metrics.budget import BudgetStatus, check_budget
+from src.metrics import budget as budget_module
+from src.metrics.budget import (
+    SPEND_CACHE_SECONDS,
+    SPEND_WAIT_SECONDS,
+    BudgetStatus,
+    DailySpendGate,
+    check_budget,
+    daily_spend_usd,
+)
 from src.metrics.db import (
+    PEER_ROW_MARK,
     RequestLogEntry,
     get_metrics_connection,
     init_metrics_db,
     log_request,
+    metrics_connection,
     now_iso,
+    resolve_metrics_db_path,
 )
 
 
@@ -319,3 +339,276 @@ class TestCheckBudget:
             assert status.needs_alert is True
         finally:
             conn.close()
+
+
+NOON = datetime(2026, 3, 10, 12, tzinfo=UTC)
+CACHE_PERIOD = timedelta(seconds=SPEND_CACHE_SECONDS)
+
+
+class Clock:
+    """A clock that moves when it is told to."""
+
+    def __init__(self) -> None:
+        self.now = NOON
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+def _spend(
+    cost: float, *, community_id: str = "hed", request_id: str = "r", at: datetime = NOON
+) -> None:
+    log_request(
+        RequestLogEntry(
+            request_id=request_id,
+            timestamp=at.isoformat(),
+            endpoint=f"/{community_id}/ask",
+            method="POST",
+            community_id=community_id,
+            status_code=200,
+            estimated_cost=cost,
+        )
+    )
+
+
+@contextmanager
+def _locked_database() -> Iterator[None]:
+    """Nothing can be read from the metrics database: another connection holds it."""
+    conn = sqlite3.connect(resolve_metrics_db_path(), isolation_level=None)
+    try:
+        # In write-ahead logging, readers do not wait for a writer.
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.execute("BEGIN EXCLUSIVE")
+        yield
+    finally:
+        conn.close()
+
+
+@pytest.fixture
+def data_dir(monkeypatch, tmp_path) -> None:
+    """The real metrics database, in a temporary data directory."""
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    init_metrics_db()
+
+
+@pytest.mark.usefixtures("data_dir")
+class TestDailySpend:
+    """The one definition of a day's spend."""
+
+    DAY = NOON.date()
+    MIDNIGHT = NOON.replace(hour=0)
+
+    @pytest.mark.parametrize(
+        ("at", "counts"),
+        [
+            (MIDNIGHT - timedelta(microseconds=1), False),
+            (MIDNIGHT, True),
+            (MIDNIGHT + timedelta(microseconds=1), True),
+            (NOON, True),
+            (MIDNIGHT + timedelta(days=1, microseconds=-1), True),
+            (MIDNIGHT + timedelta(days=1, seconds=-1), True),
+            (MIDNIGHT + timedelta(days=1), False),
+        ],
+        ids=lambda value: value.isoformat() if isinstance(value, datetime) else None,
+    )
+    def test_the_day_is_the_utc_day_of_the_stored_timestamp(self, at, counts):
+        """And the same rows as SQLite's own reading of the timestamp gives."""
+        _spend(2.0, at=at)
+        with metrics_connection() as conn:
+            assert daily_spend_usd("hed", conn, self.DAY) == (2.0 if counts else 0.0)
+            (by_date,) = conn.execute(
+                "SELECT COUNT(*) FROM request_log WHERE date(timestamp) = ?",
+                (self.DAY.isoformat(),),
+            ).fetchone()
+        assert bool(by_date) is counts
+
+    def test_check_budget_uses_it_for_today(self):
+        now = datetime.now(UTC)
+        # A different sum for each day, so that the test may run across midnight.
+        for days, cost in ((-1, 1.0), (0, 2.0), (1, 4.0)):
+            _spend(cost, at=now + timedelta(days=days))
+
+        with metrics_connection() as conn:
+            before = daily_spend_usd("hed", conn, datetime.now(UTC).date())
+            sums = (
+                daily_spend_usd("hed", conn),
+                check_budget("hed", _make_config(), conn).daily_spend_usd,
+            )
+            after = daily_spend_usd("hed", conn, datetime.now(UTC).date())
+        assert before in (2.0, 4.0)
+        assert set(sums) <= {before, after}
+
+    def test_the_index_serves_it(self):
+        statements: list[str] = []
+        with metrics_connection() as conn:
+            conn.set_trace_callback(statements.append)
+            daily_spend_usd("hed", conn, self.DAY)
+            conn.set_trace_callback(None)
+            (statement,) = statements
+            plan = " ".join(
+                row["detail"] for row in conn.execute(f"EXPLAIN QUERY PLAN {statement}")
+            )
+        assert "idx_request_log_community_timestamp" in plan
+        assert "timestamp>? AND timestamp<?" in plan
+
+
+@pytest.mark.usefixtures("data_dir")
+class TestDailySpendGate:
+    @pytest.fixture
+    def clock(self) -> Clock:
+        return Clock()
+
+    @pytest.fixture
+    def gate(self, clock) -> DailySpendGate:
+        return DailySpendGate(clock)
+
+    @pytest.fixture
+    def opened_on(self, monkeypatch) -> list[str]:
+        """The thread of each connection the gate opens; the connections are the real ones."""
+        threads: list[str] = []
+
+        def noted():
+            threads.append(threading.current_thread().name)
+            return metrics_connection()
+
+        monkeypatch.setattr(budget_module, "metrics_connection", noted)
+        return threads
+
+    @pytest.mark.parametrize(("cost", "spent"), [(4.99, False), (5.0, True), (5.01, True)])
+    async def test_under_at_and_over_the_limit(self, gate, cost, spent):
+        _spend(cost)
+        assert await gate.is_spent("hed", _make_config(daily=5.0)) is spent
+        assert await gate.is_spent("bids", _make_config(daily=5.0)) is False
+
+    async def test_the_cost_of_a_peer_row_counts(self, gate):
+        _spend(3.0)
+        _spend(2.0, request_id=f"r{PEER_ROW_MARK}bids")
+        assert await gate.is_spent("hed", _make_config(daily=5.0)) is True
+
+    async def test_yesterdays_spend_does_not_count(self, gate):
+        _spend(9.0, at=NOON - timedelta(days=1))
+        assert await gate.is_spent("hed", _make_config(daily=5.0)) is False
+
+    async def test_the_spend_is_summed_once_per_cache_period(self, gate, clock, opened_on):
+        config = _make_config(daily=5.0)
+        assert await gate.is_spent("hed", config) is False
+        _spend(6.0)
+        clock.now += CACHE_PERIOD - timedelta(seconds=1)
+        assert await gate.is_spent("hed", config) is False
+        assert len(opened_on) == 1
+
+        clock.now += timedelta(seconds=1)
+        assert await gate.is_spent("hed", config) is True
+        assert len(opened_on) == 2
+
+    async def test_a_spend_is_not_kept_into_the_next_day(self, gate, clock):
+        clock.now = NOON.replace(hour=23, minute=59, second=59)
+        _spend(6.0)
+        config = _make_config(daily=5.0)
+        assert await gate.is_spent("hed", config) is True
+        clock.now += timedelta(seconds=1)
+        assert clock.now.date() == NOON.date() + timedelta(days=1)
+        assert await gate.is_spent("hed", config) is False
+
+    async def test_requests_together_share_one_read_on_a_thread_of_the_gates(self, gate, opened_on):
+        config = _make_config(daily=5.0)
+        await asyncio.gather(*(gate.is_spent("hed", config) for _ in range(5)))
+        (thread,) = opened_on
+        assert thread.startswith("daily-spend")
+
+    async def test_a_spent_budget_is_logged_once_per_cache_period(self, gate, clock, caplog):
+        _spend(6.0)
+        config = _make_config(daily=5.0)
+        with caplog.at_level(logging.INFO, logger=budget_module.__name__):
+            for _ in range(3):
+                await gate.is_spent("hed", config)
+            (record,) = caplog.records
+            assert "hed" in record.getMessage()
+            assert "$6.0000" in record.getMessage() and "$5.00" in record.getMessage()
+
+            clock.now += CACHE_PERIOD
+            await gate.is_spent("hed", config)
+            assert len(caplog.records) == 2
+
+    async def test_an_unreadable_database_is_not_a_spent_budget(
+        self, gate, clock, caplog, opened_on
+    ):
+        resolve_metrics_db_path().write_bytes(b"this is not a database" * 100)
+        config = _make_config(daily=5.0)
+        with caplog.at_level(logging.INFO, logger=budget_module.__name__):
+            for _ in range(3):
+                assert await gate.is_spent("hed", config) is False
+            assert len(opened_on) == 1
+            (record,) = caplog.records
+            assert "Could not read today's spend of community hed" in record.getMessage()
+
+            clock.now += CACHE_PERIOD
+            assert await gate.is_spent("hed", config) is False
+            assert len(caplog.records) == 2
+
+    async def test_communities_do_not_wait_for_each_other_on_a_locked_database(self, gate, caplog):
+        """More of them than the gate has threads, and each is logged once."""
+        communities = [f"community-{i}" for i in range(budget_module.SPEND_READERS + 2)]
+        for community_id in communities:
+            _spend(6.0, community_id=community_id)
+        config = _make_config(daily=5.0)
+
+        with _locked_database(), caplog.at_level(logging.INFO, logger=budget_module.__name__):
+            started = time.monotonic()
+            spent = await asyncio.gather(*(gate.is_spent(c, config) for c in communities))
+            waited = time.monotonic() - started
+            # The failure is cached: nobody waits again.
+            started = time.monotonic()
+            spent += await asyncio.gather(*(gate.is_spent(c, config) for c in communities))
+            waited_again = time.monotonic() - started
+            messages = [record.getMessage() for record in caplog.records]
+
+        assert spent == [False] * 2 * len(communities)
+        assert waited < 2 * SPEND_WAIT_SECONDS
+        assert waited_again < SPEND_WAIT_SECONDS / 2
+        assert len(messages) == len(communities)
+        assert all("Could not read" in message for message in messages)
+
+    async def test_a_read_that_succeeds_late_replaces_the_failure(self, gate, monkeypatch):
+        monkeypatch.setattr(budget_module, "SPEND_WAIT_SECONDS", 0.1)
+        _spend(6.0)
+        config = _make_config(daily=5.0)
+        with _locked_database():
+            assert await gate.is_spent("hed", config) is False
+        await asyncio.wait([asyncio.wrap_future(gate._reads["hed"])])
+        assert await gate.is_spent("hed", config) is True
+
+    async def test_a_late_spend_of_yesterday_is_not_used_today(self, gate, clock, monkeypatch):
+        monkeypatch.setattr(budget_module, "SPEND_WAIT_SECONDS", 0.1)
+        clock.now = NOON.replace(hour=23, minute=59, second=59)
+        _spend(6.0)
+        config = _make_config(daily=5.0)
+        with _locked_database():
+            assert await gate.is_spent("hed", config) is False
+            clock.now += timedelta(seconds=2)
+        await asyncio.wait([asyncio.wrap_future(gate._reads["hed"])])
+        assert await gate.is_spent("hed", config) is False
+
+    async def test_a_reader_who_leaves_does_not_stop_the_read_for_others(
+        self, gate, opened_on, monkeypatch
+    ):
+        """Their read is still waiting for a thread, which is when it could be cancelled."""
+        monkeypatch.setattr(budget_module, "SPEND_WAIT_SECONDS", 30)
+        _spend(6.0)
+        config = _make_config(daily=5.0)
+        with _locked_database():
+            others = [
+                asyncio.create_task(gate.is_spent(f"community-{i}", config))
+                for i in range(budget_module.SPEND_READERS)
+            ]
+            while len(opened_on) < len(others):
+                await asyncio.sleep(0.01)
+            leaves, stays = (asyncio.create_task(gate.is_spent("hed", config)) for _ in range(2))
+            await asyncio.sleep(0.05)
+            leaves.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await leaves
+            assert not stays.done()
+        assert await stays is True
+        assert await asyncio.gather(*others) == [False] * len(others)
+        assert len(opened_on) == len(others) + 1

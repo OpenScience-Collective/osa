@@ -24,6 +24,8 @@ the version being released and start a new `[Unreleased]` section above it.
   Each peer run has its own metrics row under the calling community (`<request id>:peer:<community id>`), which adds to its tokens and cost and not to its requests or errors, and the usage a reader sees includes it (after a handover, only the peers the analysis run asked). See ADR 0019.
 - **The widget says which assistant is being asked (#796)**: while `ask_community` runs, the status line reads "Asking the NEMAR assistant..." instead of "Working...".
   The tool's `tool_start` event carries the asked community's short name in the new field `community_name`; no other event changes.
+- **No asking for a community over its daily budget (#795)**: once a community's spend today reaches its `budget.daily_limit_usd`, its assistant has no `ask_community` and refers the reader with a link, as with the setting off.
+  Peer runs count toward the spend, which is read at most once a minute per community; a request on the caller's own key is not checked, and the tool stays when there is no budget or the spend cannot be read.
 
 ### Fixed
 

@@ -58,6 +58,14 @@ One tool, `ask_community(community_id, question)`, builds the named assistant, r
   These rows add tokens and cost to every report and budget, and count as no request, turn or error, in the public figures too.
   The usage a reader sees includes the peers', each run priced alone, with one exception: after a handover, `done.usage` covers the analysis run and the peers it asked, not the quick run or the peers that one asked, as it never covered the quick run's own tokens.
   The tool is bound only for a caller that supplies the ledger these rows come from, so no peer runs unaccounted for.
+- **A community that has spent its daily budget cannot ask (#795).**
+  Before a run's assistant is built, the calling community's spend today is compared with `budget.daily_limit_usd`, on the same sum as the budget alerts (`daily_spend_usd` in `src/metrics/budget.py`), which includes the peers' rows and, for now, requests on a reader's own key (#798).
+  At or over the limit there is no tool, and the prompt is the one with the setting off: the assistant refers the reader with a link.
+  The spend is cached per community and process for 60 s at most, and never into the next UTC day; a run that crosses the limit finishes.
+  So spending can pass the limit by what is asked in that time.
+  A request on the caller's own key is not checked, since the community does not pay for it.
+  With no budget configured, or when the spend cannot be read within 1.5 s, the tool stays: the cap protects money and must not take the feature down.
+  Only `ask_community` is withheld; the community's own replies are not capped.
 - **An incomplete answer says so.**
   When the peer's model stopped at a length limit, the caller is told that the answer stopped short, and the row records why.
 - **Failure is a sentence.**
