@@ -22,6 +22,11 @@ the version being released and start a new `[Unreleased]` section above it.
   The peer runs on the asking request's key and model, sees the question only, and cannot ask further; at most two calls per run, 45 s each, and none of its text reaches the reader directly.
   Each peer run has its own metrics row under the calling community (`<request id>:peer:<community id>`), and the usage a reader sees includes it. See ADR 0019.
 
+### Fixed
+
+- **Issues close again when their pull request merges into develop (#781)**: GitHub blocks `pull_request_target` by default in public repositories since 2026-12-02, so the workflow failed to start on every merge.
+  It now runs on the push to `develop` and looks up the merged pull request.
+
 ## [0.8.23] - 2026-12-07
 
 ### Added
