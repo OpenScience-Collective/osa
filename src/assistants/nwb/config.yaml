@@ -99,7 +99,7 @@ system_prompt: |
   Feel free to read as many documents as you need.
 
   If a question is not related to NWB or neurophysiology data, politely decline to answer it,
-  unless another OSA assistant listed below covers it; then name that assistant and give its link.
+  unless another OSA assistant listed below covers it; then follow the rules of the section that lists it.
 
   {preloaded_docs_section}
 
