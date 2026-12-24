@@ -623,6 +623,28 @@ console.log('\na label is written once per change: a tool_call\'s label is not w
       ],
       writes: ['Asking another assistant...', 'Asking the NEMAR assistant...', 'Asking the HED assistant...', 'Analyzing results...'],
     },
+    'an assistant asked beside another tool: its name stays when the other tool starts': {
+      events: [
+        { event: 'tool_call', name: 'ask_community' },
+        { event: 'tool_call', name: 'nemar_search_datasets' },
+        { event: 'tool_start', name: 'ask_community', input: {}, community_name: 'NEMAR' },
+        { event: 'tool_start', name: 'nemar_search_datasets', input: {} },
+        { event: 'tool_end', name: 'nemar_search_datasets', output: '' },
+        { event: 'tool_end', name: 'ask_community', output: '' },
+      ],
+      writes: ['Asking another assistant...', 'Searching datasets...', 'Asking the NEMAR assistant...', 'Analyzing results...'],
+    },
+    'a named assistant, then one with no name: the name stays': {
+      events: [
+        { event: 'tool_call', name: 'ask_community' },
+        { event: 'tool_call', name: 'ask_community' },
+        { event: 'tool_start', name: 'ask_community', input: {}, community_name: 'NEMAR' },
+        { event: 'tool_start', name: 'ask_community', input: {} },
+        { event: 'tool_end', name: 'ask_community', output: '' },
+        { event: 'tool_end', name: 'ask_community', output: '' },
+      ],
+      writes: ['Asking another assistant...', 'Asking the NEMAR assistant...', 'Analyzing results...'],
+    },
     'an old server, with no tool_call: each tool_start labels': {
       events: [
         { event: 'tool_start', name: 'nemar_search_datasets', input: {} },
