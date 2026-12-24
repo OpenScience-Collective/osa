@@ -19,6 +19,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import httpx
+import httpx2
 import pytest
 import respx
 from fastapi import FastAPI
@@ -42,6 +43,7 @@ from src.api.security import resolve_byok
 from src.assistants import discover_assistants, registry
 from src.assistants.community import referral_link
 from src.core.config.community import ExtensionsConfig, McpServer, PythonPlugin
+from src.core.services import stream_retry
 from src.core.services.anthropic_llm import create_anthropic_llm
 from src.core.services.anthropic_models import HAIKU, SONNET
 from src.core.services.tagged_citations import CITATION_INSTRUCTION
@@ -59,6 +61,7 @@ from src.metrics.db import (
     resolve_metrics_db_path,
 )
 from src.metrics.middleware import MetricsMiddleware
+from src.metrics.queries import get_community_summary
 from src.tools import fetcher as fetcher_module
 from src.tools import peers as peers_module
 from src.tools.fetcher import DocumentFetcher
@@ -1148,7 +1151,7 @@ class TestPrivacy:
         assert len(rig.peers) == 1
 
         own, peer_rows = _own_and_peers()
-        row = peer_rows[":peer:hed"]
+        row = peer_rows[":peer:hed" if share else ":peer:1"]
         if not share:
             assert traced == {}
             for name in ("langfuse_trace_id", "tools_called", "conversation_id"):
@@ -1159,6 +1162,70 @@ class TestPrivacy:
         tags = {trace_id: [r["langfuse_tags"] for r in runs] for trace_id, runs in traced.items()}
         assert tags[own["langfuse_trace_id"]] == [[CALLER]]
         assert tags[row["langfuse_trace_id"]] == [[CALLER, "peer:hed"]]
+
+    @every_way
+    def test_no_row_of_an_opted_out_request_names_who_was_asked(self, client, rig, route, stream):
+        rig.caller_script = [
+            _calls((OTHER_PEER, PEER_QUESTION), (PEER, PEER_QUESTION)),
+            SAY_CALLER,
+        ]
+
+        _post(client, route, stream=stream, share_usage=False)
+
+        assert len(rig.peers) == 2
+        rows = _rows()
+        _own, peer_rows = _own_and_peers()
+        assert set(peer_rows) == {":peer:1", ":peer:2"}
+        for row in rows.values():
+            values = " ".join(str(value) for value in row.values()).lower()
+            for name in (PEER, OTHER_PEER, ASK_COMMUNITY_TOOL_NAME):
+                assert name not in values
+        # They are still told from requests, and still add their cost.
+        with metrics_connection() as conn:
+            stats = get_community_summary(CALLER, conn)
+        assert stats["total_requests"] == 1
+        assert stats["total_estimated_cost"] == pytest.approx(
+            sum(row["estimated_cost"] for row in rows.values()), abs=1e-4
+        )
+
+    def test_the_runs_of_an_opted_out_request_number_their_peers_together(self, enabled):  # noqa: ARG002
+        request = real_request("req-1")
+        request.state.share_usage = False
+        ids = []
+        for peer in (PEER, OTHER_PEER, PEER):
+            ledger = PeerLedger(request, CALLER, "/eeglab/chat", stream=True)
+            ids.append(ledger.row_id(ledger.open(peer, SimpleNamespace())))
+        assert ids == ["req-1:peer:1", "req-1:peer:2", "req-1:peer:3"]
+
+    @pytest.mark.parametrize("share", [True, False])
+    def test_a_log_line_with_the_requests_id_names_who_was_asked_only_when_shared(
+        self, client, rig, caplog, monkeypatch, share
+    ):
+        """A peer whose model call fails fast is tried again, and that is logged with the ids."""
+        monkeypatch.setattr(stream_retry, "RETRY_DELAY_SECONDS", 0.0)
+
+        class DropsOnce(StreamingScriptedChatModel):
+            def _stream(self, *args, **kwargs):
+                if not self.seen_message_lists:
+                    self.seen_message_lists.append([])
+                    raise httpx2.RemoteProtocolError("dropped")
+                yield from super()._stream(*args, **kwargs)
+
+        rig.make_peer = lambda: DropsOnce(chunk_script=[PEER_SCRIPT[1]])
+        caplog.set_level("INFO")
+
+        _post(client, "chat", stream=True, share_usage=share)
+
+        own, _peer_rows = _own_and_peers()
+        lines = [
+            f"{record.getMessage()} {getattr(record, 'community_id', '')}"
+            for record in caplog.records
+            if own["request_id"] in record.getMessage()
+        ]
+        assert any("Retrying" in line for line in lines), lines
+        assert any(f"community={PEER}" in line for line in lines) is share
+        if not share:
+            assert not any(PEER in line for line in lines)
 
 
 class TestTheSetting:

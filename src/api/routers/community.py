@@ -2565,7 +2565,9 @@ class PeerLedger:
     so that no peer outlives the run. ``calls`` is the reply's, shared by its runs.
 
     A peer's row is ``<request id>:peer:<peer id>`` (then ``:2`` for the second time the
-    request asks the same one), under the calling community, which pays. The queries that count
+    request asks the same one), under the calling community, which pays. When the reader turned
+    usage sharing off, nothing kept with the request's id may name the community asked, so the
+    row is ``<request id>:peer:1``, then ``:peer:2``, in the order the calls start. The queries that count
     requests leave these rows out (``PEER_ROW_MARK``) and those that add up cost do not. Writing it never
     touches ``request.state.metrics_logged``: the request still owes its own row, which the
     metrics middleware writes when the request is not streamed.
@@ -2615,11 +2617,11 @@ class PeerLedger:
     def open(self, peer_id: str, route: RequestRoute) -> PeerSpend:
         """Start accounting for one run of a peer."""
         times = self._times_asked[peer_id] = self._times_asked.get(peer_id, 0) + 1
-        spend = PeerSpend(
-            peer_id=peer_id,
-            route=route,
-            row_suffix=f"{PEER_ROW_MARK}{peer_id}" + (f":{times}" if times > 1 else ""),
-        )
+        if _shares_usage(self.http_request):
+            asked = peer_id + (f":{times}" if times > 1 else "")
+        else:
+            asked = str(sum(self._times_asked.values()))
+        spend = PeerSpend(peer_id=peer_id, route=route, row_suffix=f"{PEER_ROW_MARK}{asked}")
         self.spends.append(spend)
         return spend
 
@@ -2853,7 +2855,11 @@ def _create_peer_tool(
                         assistant.build_graph(),
                         state,
                         config,
-                        community_id=ask.community_id,
+                        # For its log lines, which carry the request and session ids: with
+                        # usage sharing off they may not say which community was asked.
+                        community_id=(
+                            ask.community_id if _shares_usage(ledger.http_request) else community_id
+                        ),
                         model=route.model,
                         endpoint=ledger.endpoint,
                         request_id=ledger.row_id(spend),

@@ -54,6 +54,7 @@ One tool, `ask_community(community_id, question)`, builds the named assistant, r
   Peers are built on a pool of four threads, so a documentation host that hangs holds up other peers and not every community's model calls; waiting for a thread counts toward the peer's limit.
 - **The calling community pays.**
   Each peer run writes its own `request_log` row, `<request id>:peer:<community id>` (then `:2`), under the calling community, with status 504 when it ran out of time and 499 when the reader left.
+  With usage sharing off the row is `<request id>:peer:1` (then `:peer:2`, in the order the calls start), and the log lines that carry the request's id name the calling community only, so nothing kept with that id says which community was asked.
   The caller's row is as before.
   These rows add tokens and cost to every report and budget, and count as no request, turn or error, in the public figures too.
   The usage a reader sees includes the peers', each run priced alone, with one exception: after a handover, `done.usage` covers the analysis run and the peers it asked, not the quick run or the peers that one asked, as it never covered the quick run's own tokens.
