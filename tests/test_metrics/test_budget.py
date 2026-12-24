@@ -1,15 +1,29 @@
 """Tests for budget checking."""
 
+import asyncio
+import logging
+import threading
+from datetime import UTC, datetime, timedelta
+
 import pytest
 
 from src.core.config.community import BudgetConfig
-from src.metrics.budget import BudgetStatus, check_budget
+from src.metrics import budget as budget_module
+from src.metrics.budget import (
+    SPEND_CACHE_SECONDS,
+    BudgetStatus,
+    DailySpendGate,
+    check_budget,
+)
 from src.metrics.db import (
+    PEER_ROW_MARK,
     RequestLogEntry,
     get_metrics_connection,
     init_metrics_db,
     log_request,
+    metrics_connection,
     now_iso,
+    resolve_metrics_db_path,
 )
 
 
@@ -319,3 +333,131 @@ class TestCheckBudget:
             assert status.needs_alert is True
         finally:
             conn.close()
+
+
+class Clock:
+    """A clock that moves when it is told to."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _spend(cost: float, *, request_id: str = "r", timestamp: str | None = None) -> None:
+    log_request(
+        RequestLogEntry(
+            request_id=request_id,
+            timestamp=timestamp or now_iso(),
+            endpoint="/hed/ask",
+            method="POST",
+            community_id="hed",
+            status_code=200,
+            estimated_cost=cost,
+        )
+    )
+
+
+class TestDailySpendGate:
+    """The gate on the real metrics database, in a temporary data directory."""
+
+    @pytest.fixture(autouse=True)
+    def _database(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("DATA_DIR", str(tmp_path))
+        init_metrics_db()
+
+    @pytest.fixture
+    def clock(self) -> Clock:
+        return Clock()
+
+    @pytest.fixture
+    def gate(self, clock) -> DailySpendGate:
+        return DailySpendGate(clock)
+
+    @pytest.fixture
+    def opened_on(self, monkeypatch) -> list[threading.Thread]:
+        """The thread of each connection the gate opens; the connections are the real ones."""
+        threads: list[threading.Thread] = []
+
+        def noted():
+            threads.append(threading.current_thread())
+            return metrics_connection()
+
+        monkeypatch.setattr(budget_module, "metrics_connection", noted)
+        return threads
+
+    @pytest.mark.parametrize(("cost", "spent"), [(4.99, False), (5.0, True), (5.01, True)])
+    async def test_under_at_and_over_the_limit(self, gate, cost, spent):
+        _spend(cost)
+        assert await gate.is_spent("hed", _make_config(daily=5.0)) is spent
+        assert await gate.is_spent("bids", _make_config(daily=5.0)) is False
+
+    async def test_the_cost_of_a_peer_row_counts(self, gate):
+        _spend(3.0)
+        _spend(2.0, request_id=f"r{PEER_ROW_MARK}bids")
+        assert await gate.is_spent("hed", _make_config(daily=5.0)) is True
+
+    async def test_the_day_starts_where_check_budgets_does(self, clock):
+        midnight = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+        config = _make_config(daily=5.0)
+
+        async def spent() -> bool:
+            with metrics_connection() as conn:
+                alerted = check_budget("hed", config, conn).daily_exceeded
+            gated = await DailySpendGate(clock).is_spent("hed", config)
+            assert gated is alerted
+            return gated
+
+        _spend(9.0, timestamp=(midnight - timedelta(microseconds=1)).isoformat())
+        assert await spent() is False
+        _spend(5.0, timestamp=midnight.isoformat())
+        assert await spent() is True
+
+    async def test_the_spend_is_summed_once_per_cache_period(self, gate, clock, opened_on):
+        config = _make_config(daily=5.0)
+        assert await gate.is_spent("hed", config) is False
+        _spend(6.0)
+        clock.now += SPEND_CACHE_SECONDS - 1
+        assert await gate.is_spent("hed", config) is False
+        assert len(opened_on) == 1
+
+        clock.now += 1
+        assert await gate.is_spent("hed", config) is True
+        assert len(opened_on) == 2
+
+    async def test_requests_together_share_one_sum_off_the_event_loop(self, gate, opened_on):
+        config = _make_config(daily=5.0)
+        await asyncio.gather(*(gate.is_spent("hed", config) for _ in range(5)))
+        (thread,) = opened_on
+        assert thread is not threading.current_thread()
+
+    async def test_a_spent_budget_is_logged_once_per_cache_period(self, gate, clock, caplog):
+        _spend(6.0)
+        config = _make_config(daily=5.0)
+        with caplog.at_level(logging.INFO, logger=budget_module.__name__):
+            for _ in range(3):
+                await gate.is_spent("hed", config)
+            (record,) = caplog.records
+            assert "hed" in record.getMessage()
+            assert "$6.0000" in record.getMessage() and "$5.00" in record.getMessage()
+
+            clock.now += SPEND_CACHE_SECONDS
+            await gate.is_spent("hed", config)
+            assert len(caplog.records) == 2
+
+    async def test_an_unreadable_database_is_not_a_spent_budget(
+        self, gate, clock, caplog, opened_on
+    ):
+        resolve_metrics_db_path().write_bytes(b"this is not a database" * 100)
+        config = _make_config(daily=5.0)
+        with caplog.at_level(logging.INFO, logger=budget_module.__name__):
+            for _ in range(3):
+                assert await gate.is_spent("hed", config) is False
+            assert len(opened_on) == 1
+            (record,) = caplog.records
+            assert "Could not read today's spend of community hed" in record.getMessage()
+
+            clock.now += SPEND_CACHE_SECONDS
+            assert await gate.is_spent("hed", config) is False
+            assert len(caplog.records) == 2

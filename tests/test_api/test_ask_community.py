@@ -46,8 +46,18 @@ from src.core.services.anthropic_models import HAIKU, SONNET
 from src.core.services.tagged_citations import CITATION_INSTRUCTION
 from src.knowledge.db import active_mirror_context, get_active_mirror, init_db
 from src.knowledge.mirror import create_mirror
+from src.metrics import budget as budget_module
+from src.metrics.budget import DailySpendGate
 from src.metrics.cost import estimate_cost
-from src.metrics.db import init_metrics_db, metrics_connection
+from src.metrics.db import (
+    PEER_ROW_MARK,
+    RequestLogEntry,
+    init_metrics_db,
+    log_request,
+    metrics_connection,
+    now_iso,
+    resolve_metrics_db_path,
+)
 from src.metrics.middleware import MetricsMiddleware
 from src.tools import fetcher as fetcher_module
 from src.tools import peers as peers_module
@@ -1227,6 +1237,118 @@ class TestTheSetting:
                 registry._assistants.pop(community_id)
         assistant = self._build(CALLER, ledger=True)
         assert ASK_COMMUNITY_TOOL_NAME not in [tool.name for tool in assistant.tools]
+
+
+class TestTheDailyBudget:
+    """A community that has spent its daily budget cannot ask; its assistant only refers."""
+
+    ORIGIN = SHIPPED[CALLER].community_config.cors_origins[0]
+    LIMIT = SHIPPED[CALLER].community_config.budget.daily_limit_usd
+
+    @pytest.fixture(autouse=True)
+    def gate(self, monkeypatch) -> DailySpendGate:
+        """This test's own cache, and a key of the community's for requests to spend."""
+        monkeypatch.setenv("TEST_COMMUNITY_KEY", "sk-ant-the-communitys-key")
+        self._configure(anthropic_api_key_env_var="TEST_COMMUNITY_KEY")
+        gate = DailySpendGate()
+        monkeypatch.setattr(community_module, "_daily_spend_gate", gate)
+        return gate
+
+    @pytest.fixture
+    def reads(self, monkeypatch) -> list[None]:
+        """One entry for each time the spend is read, from the real database."""
+        reads: list[None] = []
+
+        def noted():
+            reads.append(None)
+            return metrics_connection()
+
+        monkeypatch.setattr(budget_module, "metrics_connection", noted)
+        return reads
+
+    @staticmethod
+    def _configure(**changes) -> None:
+        config = registry.get_community_config(CALLER)
+        registry.register_from_config(config.model_copy(update=changes))
+
+    @staticmethod
+    def _spent(cost: float, request_id: str = "earlier") -> None:
+        log_request(
+            RequestLogEntry(
+                request_id=request_id,
+                timestamp=now_iso(),
+                endpoint=f"/{CALLER}/ask",
+                method="POST",
+                community_id=CALLER,
+                status_code=200,
+                estimated_cost=cost,
+            )
+        )
+
+    def _ask(self, client, route: str = "ask", *, stream: bool = False, own_key: bool = False):
+        field = "question" if route == "ask" else "message"
+        response = client.post(
+            f"/{CALLER}/{route}",
+            headers=HEADERS if own_key else {"Origin": self.ORIGIN},
+            json={field: READER_QUESTION, "stream": stream},
+        )
+        assert response.status_code == 200, response.text
+
+    @staticmethod
+    def _was_offered(rig: Rig) -> bool:
+        """Whether the caller could ask: its prompt says so, and its call reached a peer."""
+        prompt = str(rig.caller.seen_message_lists[0][0].content)
+        section = prompt.split("## Other OSA assistants", 1)[1]
+        offered = "call `ask_community`" in section
+        assert ("You cannot call them" in section) is not offered
+        assert len(rig.peers) == int(offered)
+        return offered
+
+    @every_way
+    def test_over_the_limit_there_is_no_tool(self, client, rig, route, stream):
+        self._spent(self.LIMIT + 1)
+        self._ask(client, route, stream=stream)
+        assert self._was_offered(rig) is False
+
+    @every_way
+    def test_under_the_limit_there_is(self, client, rig, route, stream, reads):
+        self._spent(self.LIMIT - 0.01)
+        self._ask(client, route, stream=stream)
+        assert self._was_offered(rig) is True
+        assert len(reads) == 1
+
+    def test_a_peers_cost_reaches_the_limit(self, client, rig):
+        self._spent(self.LIMIT - 1)
+        self._spent(1, f"earlier{PEER_ROW_MARK}{PEER}")
+        self._ask(client)
+        assert self._was_offered(rig) is False
+
+    def test_a_request_on_the_callers_own_key_is_not_checked(self, client, rig, reads):
+        self._spent(self.LIMIT + 1)
+        self._ask(client, own_key=True)
+        assert self._was_offered(rig) is True
+        assert reads == []
+
+    def test_a_community_with_no_budget_has_no_limit(self, client, rig, reads):
+        self._configure(budget=None)
+        self._spent(self.LIMIT + 1)
+        self._ask(client)
+        assert self._was_offered(rig) is True
+        assert reads == []
+
+    def test_an_unreadable_database_does_not_take_the_tool_away(self, client, rig, reads):
+        resolve_metrics_db_path().write_bytes(b"this is not a database" * 100)
+        self._ask(client)
+        assert self._was_offered(rig) is True
+        assert len(reads) == 1
+
+    def test_with_the_setting_off_nothing_is_read(self, client, rig, reads, monkeypatch):
+        monkeypatch.setenv("ASK_COMMUNITY_ENABLED", "false")
+        get_settings.cache_clear()
+        self._spent(self.LIMIT + 1)
+        self._ask(client)
+        assert self._was_offered(rig) is False
+        assert reads == []
 
 
 async def test_the_chat_session_keeps_the_callers_reply_only(rig):
