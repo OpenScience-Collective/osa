@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from src.cli.client import DEFAULT_TIMEOUT
 from src.tools import peers as peers_module
 from src.tools.peers import (
     ASK_COMMUNITY_TOOL_NAME,
@@ -34,6 +35,7 @@ BETA = Peer("beta", "Beta Assistant", "https://demo.example/beta")
 QUESTION = "Which alpha term marks a stimulus?"
 SECRET = "sk-secret-in-an-error"
 WIDGET = Path(__file__).resolve().parents[2] / "frontend/osa-chat-widget.js"
+WORKER = Path(__file__).resolve().parents[2] / "workers/osa-worker/index.js"
 
 
 def _tool(
@@ -180,6 +182,148 @@ class TestTwoCallsPerReply:
         assert "not asked" in reply
 
 
+class Clock:
+    """The peers' clock, which moves when a test says so."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class TestTheTimeOfAReply:
+    """60 s for a reply's peers in all, counted while at least one runs."""
+
+    @pytest.fixture(autouse=True)
+    def clock(self, monkeypatch) -> Clock:
+        clock = Clock()
+        monkeypatch.setattr(peers_module, "_now", clock)
+        return clock
+
+    @pytest.fixture
+    def limits(self, monkeypatch) -> list[float]:
+        """The time limit each peer was run with."""
+        limits: list[float] = []
+        run_isolated = peers_module._run_isolated
+
+        async def noted(run_peer, ask, timeout_s, calls):
+            limits.append(timeout_s)
+            return await run_isolated(run_peer, ask, timeout_s, calls)
+
+        monkeypatch.setattr(peers_module, "_run_isolated", noted)
+        return limits
+
+    @staticmethod
+    def _takes(clock: Clock, *seconds: float):
+        """A peer that takes so long, by its turn."""
+        turns = iter(seconds)
+
+        async def run(_ask: PeerAsk) -> PeerAnswer:
+            clock.now += next(turns)
+            return PeerAnswer("An answer.")
+
+        return run
+
+    @pytest.mark.parametrize(
+        ("first", "second"), [(5.0, 45.0), (15.0, 45.0), (20.0, 40.0), (45.0, 15.0), (50.0, 10.0)]
+    )
+    async def test_a_later_call_gets_what_is_left(self, clock, limits, first, second):
+        tool = _tool(self._takes(clock, first, 1.0))
+        await _ask(tool)
+        clock.now += 300.0  # The assistant's own time is not the peers'.
+        assert isinstance(await _ask(tool, "beta"), list)
+        assert limits == [45.0, second]
+
+    async def test_with_under_ten_seconds_left_it_is_refused(self, clock, limits):
+        tool = _tool(self._takes(clock, 50.1, 1.0))
+        await _ask(tool)
+
+        reply = await _ask(tool, "beta")
+
+        assert limits == [45.0]
+        assert "no time left" in reply and "not asked" in reply and BETA.link in reply
+
+    async def test_two_in_parallel_keep_45_seconds_each_and_count_once(self, clock, limits):
+        both = asyncio.Barrier(2)
+
+        async def run(ask: PeerAsk) -> PeerAnswer:
+            await both.wait()
+            clock.now += 20.0 if ask.community_id == "alpha" else 0.0
+            await both.wait()
+            return PeerAnswer("An answer.")
+
+        calls = PeerCalls()
+        tool = _tool(run, calls=calls)
+        await asyncio.gather(_ask(tool), _ask(tool, "beta"))
+
+        assert limits == [45.0, 45.0]
+        assert calls.seconds_used == 20.0
+
+    async def test_time_between_calls_is_not_counted_and_overlap_is_counted_once(self, clock):
+        calls = PeerCalls()
+        calls.begin()
+        clock.now += 10.0
+        calls.begin()
+        clock.now += 10.0
+        calls.end()
+        clock.now += 5.0
+        assert calls.seconds_used == 25.0
+        calls.end()
+        clock.now += 100.0
+        assert (calls.seconds_used, calls.seconds_left) == (25.0, 35.0)
+
+    @pytest.mark.parametrize("how", ["raises", "is cancelled"])
+    async def test_a_call_that_does_not_answer_counts_too(self, clock, how):
+        started = asyncio.Event()
+
+        async def run(_ask: PeerAsk) -> PeerAnswer:
+            clock.now += 30.0
+            started.set()
+            if how == "raises":
+                raise ValueError
+            await asyncio.sleep(30)
+            return PeerAnswer("nobody is listening")
+
+        calls = PeerCalls()
+        call = asyncio.create_task(_ask(_tool(run, calls=calls)))
+        await started.wait()
+        if how == "is cancelled":
+            call.cancel()
+        await asyncio.wait([call])
+        clock.now += 100.0
+        assert calls.seconds_used == 30.0
+
+    async def test_the_next_run_of_the_reply_has_what_is_left(self, clock, limits):
+        calls = PeerCalls()
+        await _ask(_tool(self._takes(clock, 40.0), calls=calls))
+
+        later = calls.for_next_run()
+        await _ask(_tool(self._takes(clock, 1.0), calls=later), "beta")
+
+        assert limits == [45.0, 20.0]
+        assert (later.made, later.seconds_used) == (2, 41.0)
+
+    async def test_a_peer_with_less_time_must_answer_sooner(self, clock):
+        """At two thirds of its time, as with all of it, or its work would be lost."""
+        told = []
+
+        async def run(ask: PeerAsk) -> PeerAnswer:
+            began = clock.now
+            time_limit = 45.0 if ask.community_id == "alpha" else 15.0
+            for share in (0.6, 0.7):
+                clock.now = began + share * time_limit
+                told.append(ask.must_answer_now())
+            clock.now = began + 45.0
+            return PeerAnswer("An answer.")
+
+        tool = _tool(run)
+        await _ask(tool)
+        await _ask(tool, "beta")
+
+        assert told == [False, True, False, True]
+
+
 class TestIsolation:
     async def test_the_peer_sees_no_context_value_of_the_caller(self):
         value = contextvars.ContextVar("value", default="empty")
@@ -220,6 +364,13 @@ class TestStopping:
 
         longest = peers_module.PEER_TIMEOUT_S + peers_module._CANCEL_GRACE_S
         assert FINAL_ANSWER_AFTER_S < longest < int(allowed) / 1000
+
+    def test_a_replys_peers_leave_the_assistant_half_of_a_request(self):
+        """The Cloudflare worker and the CLI end a request after the same time."""
+        (relay,) = re.findall(r"REQUEST_TIMEOUT: (\d+),", WORKER.read_text())
+
+        assert int(relay) / 1000 == DEFAULT_TIMEOUT.read
+        assert DEFAULT_TIMEOUT.read / 2 >= peers_module.REPLY_PEER_TIME_S
 
     async def test_cancelling_the_caller_cancels_the_peer(self):
         started = asyncio.Event()

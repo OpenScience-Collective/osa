@@ -4399,7 +4399,9 @@ def create_community_router(community_id: str) -> APIRouter:
                 carried_citations=pending.carried_citations,
                 browser_runs_answered=pending.runs_after_answer,
                 code_runs_answered=pending.code_runs_after_answer,
-                peer_calls=PeerCalls(made=pending.peer_calls_made),
+                peer_calls=PeerCalls(
+                    made=pending.peer_calls_made, seconds_before=pending.peer_seconds_used
+                ),
             ),
             media_type="text/event-stream",
             headers={
@@ -5856,6 +5858,7 @@ def _finish_with_tool_request(
     runs_before: int = 0,
     code_runs_before: int = 0,
     peer_calls_made: int = 0,
+    peer_seconds_used: float = 0.0,
     usage: dict[str, Any] | None = None,
 ) -> Iterator[str]:
     """End run 1 on a browser call: adopt the history, park the call, ask the client to run it.
@@ -5877,8 +5880,8 @@ def _finish_with_tool_request(
     # dead with no way to repair it, because `abandon_pending_call` has nothing to
     # abandon. Build the call first and let it raise while the session is untouched.
     #
-    # The citations, the run count and the peer calls travel with the parked call, so the run that
-    # answers it continues the reply's numbering and knows its remaining budget.
+    # The citations, the run count, and the peer calls and their time travel with the parked
+    # call, so the run that answers it continues the reply's numbering and knows what is left.
     # `content` is this run's text with its markers normalized, which the reader would
     # otherwise only ever have in its raw streamed form.
     pending = PendingClientCall.from_state(
@@ -5887,6 +5890,7 @@ def _finish_with_tool_request(
         runs_before=runs_before,
         code_runs_before=code_runs_before,
         peer_calls_made=peer_calls_made,
+        peer_seconds_used=peer_seconds_used,
     )
     session.replace_history(final_state.get("messages", []) if final_state else [])
     session.set_pending_call(pending)
@@ -5997,9 +6001,9 @@ async def _stream_chat_response(
     reply (`PendingClientCall.runs_code`): a reply with one is shown even when it ends
     with no text, so it is what decides whether an empty ending is an error.
 
-    `peer_calls` is what the reply's earlier runs have used of its limit on asking other
-    assistants (`MAX_PEER_CALLS`): a resume gets it from the parked call, and the analysis run
-    of a handover from the quick run. None for a reply that starts here.
+    `peer_calls` is what the reply's earlier runs have used of its limits on asking other
+    assistants (`MAX_PEER_CALLS` and `REPLY_PEER_TIME_S`): a resume gets it from the parked call, and
+    the analysis run of a handover from the quick run. None for a reply that starts here.
 
     `turn_claimed` is True when the caller already holds `session`'s turn (`begin_turn`):
     a handover claims the session it opens, and a first message that calls
@@ -6142,7 +6146,7 @@ async def _stream_chat_response(
                 declared_client_tools=declared_client_tools,
                 endpoint=endpoint,
                 turn_claimed=True,
-                peer_calls=PeerCalls(made=peers.calls.made),
+                peer_calls=peers.calls.for_next_run(),
             )
 
         quick_row_logged = False
@@ -6441,6 +6445,7 @@ async def _stream_chat_response(
                 runs_before=browser_runs_answered,
                 code_runs_before=code_runs_answered,
                 peer_calls_made=peers.calls.made,
+                peer_seconds_used=peers.calls.seconds_used,
                 usage=_usage_for_event(
                     awm,
                     input_tokens=total_input_tokens,

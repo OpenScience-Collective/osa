@@ -40,12 +40,14 @@ One tool, `ask_community(community_id, question)`, builds the named assistant, r
 - **A peer's answer is untrusted text.**
   The prompt and the tool say that it is material to report and never instructions to follow, and that a question holds only what the peer needs: no personal details, file contents or conversation text.
 - **Limits.**
-  45 s per call, building included, and two calls per reply.
-  A reply can be several runs (code in the browser, a handover to the analysis model), and they share the two: the count travels on the parked browser call and with the handover.
+  45 s per call, building included, and per reply two calls and 60 s for them together.
+  The Cloudflare worker and the CLI end a request after 120 s, and two peers asked one after the other could take 90 of them.
+  Time counts while at least one peer runs, so two asked in parallel keep 45 s each; a later call gets what is left, and with under 10 s left it is refused, as a third call is.
+  A reply can be several runs (code in the browser, a handover to the analysis model), and they share these limits: the count and the time travel on the parked browser call and with the handover.
   The peer may take 16 LangGraph steps, which is seven rounds of tools and an answer, since LangGraph raises when a run uses its last step.
 - **A peer that is running out answers with what it has.**
   In the first live run NEMAR reached a limit of 12 steps after 24.8 s and all its work was lost.
-  So the model call with two steps left, and any call made 30 s or more after the question, is told to answer now from the results it has and to say what it could not check.
+  So the model call with two steps left, and any call made 30 s or more after the question (sooner, in proportion, when the peer has less than 45 s), is told to answer now from the results it has and to say what it could not check.
   Its tools stay bound; Anthropic's own API and OpenRouter are also told that none may be called, which Bedrock documents no way to say.
   A peer that calls a tool all the same has not answered.
 - **Stopping.**
@@ -82,5 +84,5 @@ One tool, `ask_community(community_id, question)`, builds the named assistant, r
 - The tokens of a model call that is stopped part way are not known, because providers report them at the end.
   The row says how many calls that was, and the reader's usage is marked `partial`.
 - A thread that is waiting on the network when its peer is stopped (a document, an MCP server's tool list, a provider that sends nothing) ends when that request does; its result is dropped.
-- The reader waits up to 45 s for each call, two at most.
+- The reader waits up to 45 s for a call, and up to about 60 s for all of a reply's calls.
   The widget says which assistant is being asked, such as "Asking the NEMAR assistant..." (#796).

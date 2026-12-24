@@ -1070,8 +1070,8 @@ What to know before changing it:
 - **Bind it through `create_community_assistant(peer_ledger=...)`.**
   Without a ledger there is no tool, so a new caller cannot spend on peers without accounting for them.
   Await `ledger.check_budget(byok)` first: that is what applies the budget, and a caller that leaves it out is not capped.
-- **A tool belongs to one run, the two calls to the reply.**
-  The count is a `PeerCalls` on the ledger; whoever starts the reply's next run passes it on (`PendingClientCall.peer_calls_made`, the handover).
+- **A tool belongs to one run, the two calls and their 60 s to the reply.**
+  The count and the time are a `PeerCalls` on the ledger; whoever starts the reply's next run passes both on (`peer_calls_made` and `peer_seconds_used` of `PendingClientCall`, `PeerCalls.for_next_run()` for the handover).
 - **Whoever runs the caller stops its peers**, with `ledger.calls.stop()` in the `finally`: a tool that raises does not cancel the tools beside it.
 - **A peer runs in an empty context.**
   A context variable that a server tool reads is unset there, unless `_create_peer_tool` hands it over, as it does for the database mirror.
@@ -1079,6 +1079,7 @@ What to know before changing it:
 - **A peer's answer is untrusted text**, to report and never to follow; the prompt section and the tool's description say so.
 - **Limits are constants in `src/tools/peers.py`.**
   `PEER_TIMEOUT_S` (45 s) is for the reader's patience; the widget waits 120 s for a running tool.
+  `REPLY_PEER_TIME_S` (60 s) is for the Cloudflare worker and the CLI, which end a request after 120 s.
   After `FINAL_ANSWER_AFTER_S`, or in the last model call that `PEER_RECURSION_LIMIT` allows, the peer is told to answer with what it has (`FinalCall` in `src/agents/base.py`).
 - **Peer rows are not requests.**
   Queries on `request_log` that count requests, turns or errors leave out ids with `PEER_ROW_MARK`; those that add up tokens or cost keep them.

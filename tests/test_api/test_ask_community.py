@@ -994,6 +994,40 @@ START_ANALYSIS = [*_anthropic_call("start_analysis", "toolu_start", {"reason": "
 ASK_TWO = _calls((PEER, PEER_QUESTION), (OTHER_PEER, PEER_QUESTION))
 
 
+ASK_OTHER = _calls((OTHER_PEER, PEER_QUESTION))
+
+
+@pytest.fixture
+def takes(rig, monkeypatch) -> Callable[[float], None]:
+    """Makes each peer take so many seconds, on the peers' own clock, and then answer."""
+    now = [1000.0]
+    monkeypatch.setattr(peers_module, "_now", lambda: now[0])
+
+    def set_seconds(seconds: float) -> None:
+        def make_peer() -> StreamingScriptedChatModel:
+            now[0] += seconds
+            return StreamingScriptedChatModel(chunk_script=PEER_SCRIPT[1:])
+
+        rig.make_peer = make_peer
+
+    return set_seconds
+
+
+class TestTheTimeOfAReply:
+    @every_way
+    @pytest.mark.parametrize(("seconds", "peers"), [(20.0, 2), (52.0, 1)])
+    def test_a_second_call_needs_time_that_is_left(
+        self, client, rig, takes, route, stream, seconds, peers
+    ):
+        takes(seconds)
+        rig.caller_script = [ASK_PEER, ASK_OTHER, SAY_CALLER]
+
+        _post(client, route, stream=stream)
+
+        assert len(rig.peers) == peers
+        assert ("no time left" in str(rig.tool_replies[-1].content)) is (peers == 1)
+
+
 class TestAReplyOfSeveralRuns:
     """NEMAR's chat runs code in the browser and hands over to an analysis model; the two
     peer calls are the reply's, whichever of its runs makes them."""
@@ -1045,6 +1079,42 @@ class TestAReplyOfSeveralRuns:
         assert _events(response)[-1]["event"] == "done"
         assert len(rig.peers) == 2
         assert self._refused(rig) == 1
+
+    def test_a_resume_has_only_the_time_that_is_left(self, client, rig, takes):
+        takes(52.0)
+        rig.analysis_script = [ASK_PEER, EXECUTE, ASK_OTHER, SAY_CALLER]
+        parked = self._chat(client, "Plot the spectrum of on002718")[-1]
+        session = _get_session_store("nemar")[parked["session_id"]]
+        assert session.pending_call.peer_seconds_used == pytest.approx(52.0)
+        assert not any("peer" in key for key in parked)
+
+        response = client.post(
+            "/nemar/chat/resume",
+            headers=HEADERS,
+            json={
+                "session_id": parked["session_id"],
+                "client_tools": ["execute_code"],
+                "result": {"call_id": parked["call_id"], "status": "ok"},
+            },
+        )
+
+        assert _events(response)[-1]["event"] == "done"
+        assert len(rig.peers) == 1
+        assert "no time left" in str(rig.callers[SONNET].seen_message_lists[-1][-1].content)
+
+    @pytest.mark.parametrize("earlier_turn", [False, True])
+    def test_a_handover_has_only_the_time_that_is_left(self, client, rig, takes, earlier_turn):
+        takes(52.0)
+        first = [SAY_CALLER] if earlier_turn else []
+        rig.caller_script = [*first, ASK_PEER, START_ANALYSIS, scripted_reply(PROVIDER, "So far")]
+        rig.analysis_script = [ASK_OTHER, SAY_CALLER]
+        body = {"session_id": self._chat(client)[-1]["session_id"]} if earlier_turn else {}
+
+        done = self._chat(client, **body)[-1]
+
+        assert (done["event"], done["mode"]) == ("done", "analysis")
+        assert len(rig.peers) == 1
+        assert "no time left" in str(rig.callers[SONNET].seen_message_lists[-1][-1].content)
 
     @pytest.mark.parametrize("earlier_turn", [False, True])
     def test_a_handover_passes_the_count_on(self, client, rig, earlier_turn):
