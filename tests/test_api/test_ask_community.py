@@ -15,6 +15,7 @@ import json
 import threading
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import httpx
@@ -47,7 +48,7 @@ from src.core.services.tagged_citations import CITATION_INSTRUCTION
 from src.knowledge.db import active_mirror_context, get_active_mirror, init_db
 from src.knowledge.mirror import create_mirror
 from src.metrics import budget as budget_module
-from src.metrics.budget import DailySpendGate
+from src.metrics.budget import SPEND_CACHE_SECONDS, DailySpendGate
 from src.metrics.cost import estimate_cost
 from src.metrics.db import (
     PEER_ROW_MARK,
@@ -55,7 +56,6 @@ from src.metrics.db import (
     init_metrics_db,
     log_request,
     metrics_connection,
-    now_iso,
     resolve_metrics_db_path,
 )
 from src.metrics.middleware import MetricsMiddleware
@@ -1246,13 +1246,13 @@ class TestTheDailyBudget:
     LIMIT = SHIPPED[CALLER].community_config.budget.daily_limit_usd
 
     @pytest.fixture(autouse=True)
-    def gate(self, monkeypatch) -> DailySpendGate:
-        """This test's own cache, and a key of the community's for requests to spend."""
+    def _gate(self, monkeypatch):
+        """This test's own cache and clock, and a key of the community's to spend."""
         monkeypatch.setenv("TEST_COMMUNITY_KEY", "sk-ant-the-communitys-key")
         self._configure(anthropic_api_key_env_var="TEST_COMMUNITY_KEY")
-        gate = DailySpendGate()
+        self.now = datetime(2026, 3, 10, 12, tzinfo=UTC)
+        gate = DailySpendGate(lambda: self.now)
         monkeypatch.setattr(community_module, "_daily_spend_gate", gate)
-        return gate
 
     @pytest.fixture
     def reads(self, monkeypatch) -> list[None]:
@@ -1267,19 +1267,18 @@ class TestTheDailyBudget:
         return reads
 
     @staticmethod
-    def _configure(**changes) -> None:
-        config = registry.get_community_config(CALLER)
+    def _configure(community_id: str = CALLER, **changes) -> None:
+        config = registry.get_community_config(community_id)
         registry.register_from_config(config.model_copy(update=changes))
 
-    @staticmethod
-    def _spent(cost: float, request_id: str = "earlier") -> None:
+    def _spent(self, cost: float, request_id: str = "earlier", community_id: str = CALLER) -> None:
         log_request(
             RequestLogEntry(
                 request_id=request_id,
-                timestamp=now_iso(),
-                endpoint=f"/{CALLER}/ask",
+                timestamp=self.now.isoformat(),
+                endpoint=f"/{community_id}/ask",
                 method="POST",
-                community_id=CALLER,
+                community_id=community_id,
                 status_code=200,
                 estimated_cost=cost,
             )
@@ -1349,6 +1348,76 @@ class TestTheDailyBudget:
         self._ask(client)
         assert self._was_offered(rig) is False
         assert reads == []
+
+    @pytest.fixture
+    def nemar(self, rig) -> Callable[..., list[dict]]:
+        """NEMAR's chat on its own key. While its first peer is being asked, the community
+        reaches its limit and the cached spend expires."""
+        _register_nemar_offline()
+        self._configure("nemar", anthropic_api_key_env_var="TEST_COMMUNITY_KEY")
+        config = registry.get_community_config("nemar")
+
+        def crosses_the_limit() -> StreamingScriptedChatModel:
+            self._spent(config.budget.daily_limit_usd, community_id="nemar")
+            self.now += timedelta(seconds=SPEND_CACHE_SECONDS)
+            return StreamingScriptedChatModel(chunk_script=PEER_SCRIPT)
+
+        rig.make_peer = crosses_the_limit
+
+        def post(client: TestClient, path: str, **body) -> list[dict]:
+            response = client.post(
+                f"/nemar/{path}",
+                headers={"Origin": config.cors_origins[0]},
+                json={"client_tools": ["execute_code"], **body},
+            )
+            assert response.status_code == 200, response.text
+            return _events(response)
+
+        return post
+
+    @staticmethod
+    def _run_was_offered(messages: list) -> bool:
+        return "call `ask_community`" in str(messages[0].content)
+
+    def test_a_handover_checks_again_and_the_run_that_crossed_finishes(self, client, rig, nemar):
+        summary = scripted_reply(PROVIDER, "So far")
+        rig.caller_script = [SAY_CALLER, ASK_PEER, START_ANALYSIS, summary]
+        rig.analysis_script = [ASK_TWO, SAY_CALLER]
+        session_id = nemar(client, "chat", message="What is on002718?", stream=True)[-1][
+            "session_id"
+        ]
+
+        done = nemar(client, "chat", message="And its events?", stream=True, session_id=session_id)[
+            -1
+        ]
+
+        assert (done["event"], done["mode"]) == ("done", "analysis")
+        # The quick run asked, got its answer and went on to hand over.
+        _first_turn, asks, reads_answer, _summary = rig.caller.seen_message_lists
+        assert self._run_was_offered(asks)
+        assert PEER_ANSWER in str(reads_answer[-1].content)
+        # The analysis run tried twice and reached nobody.
+        assert not self._run_was_offered(rig.callers[SONNET].seen_message_lists[0])
+        assert len(rig.peers) == 1
+
+    def test_a_resume_checks_again_and_the_run_that_crossed_finishes(self, client, rig, nemar):
+        rig.analysis_script = [ASK_PEER, EXECUTE, ASK_TWO, SAY_CALLER]
+        parked = nemar(client, "chat", message="Plot the spectrum of on002718", stream=True)[-1]
+        assert parked["event"] == "tool_request"
+
+        done = nemar(
+            client,
+            "chat/resume",
+            session_id=parked["session_id"],
+            result={"call_id": parked["call_id"], "status": "ok"},
+        )[-1]
+
+        assert done["event"] == "done"
+        asks, reads_answer, resumes, _last = rig.callers[SONNET].seen_message_lists
+        assert self._run_was_offered(asks)
+        assert PEER_ANSWER in str(reads_answer[-1].content)
+        assert not self._run_was_offered(resumes)
+        assert len(rig.peers) == 1
 
 
 async def test_the_chat_session_keeps_the_callers_reply_only(rig):
