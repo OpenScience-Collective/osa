@@ -42,7 +42,7 @@ from src.api.routers.community import (
 from src.api.security import resolve_byok
 from src.assistants import discover_assistants, registry
 from src.assistants.community import referral_link
-from src.core.config.community import ExtensionsConfig, McpServer, PythonPlugin
+from src.core.config.community import BudgetConfig, ExtensionsConfig, McpServer, PythonPlugin
 from src.core.services import stream_retry
 from src.core.services.anthropic_llm import create_anthropic_llm
 from src.core.services.anthropic_models import HAIKU, SONNET
@@ -50,7 +50,7 @@ from src.core.services.tagged_citations import CITATION_INSTRUCTION
 from src.knowledge.db import active_mirror_context, get_active_mirror, init_db
 from src.knowledge.mirror import create_mirror
 from src.metrics import budget as budget_module
-from src.metrics.budget import SPEND_CACHE_SECONDS, DailySpendGate
+from src.metrics.budget import SPEND_CACHE_SECONDS, SpendGate
 from src.metrics.cost import estimate_cost
 from src.metrics.db import (
     PEER_ROW_MARK,
@@ -1306,8 +1306,8 @@ class TestTheSetting:
         assert ASK_COMMUNITY_TOOL_NAME not in [tool.name for tool in assistant.tools]
 
 
-class TestTheDailyBudget:
-    """A community that has spent its daily budget cannot ask; its assistant only refers."""
+class TestTheBudget:
+    """A community that has spent its budget cannot ask; its assistant only refers."""
 
     ORIGIN = SHIPPED[CALLER].community_config.cors_origins[0]
     LIMIT = SHIPPED[CALLER].community_config.budget.daily_limit_usd
@@ -1318,8 +1318,8 @@ class TestTheDailyBudget:
         monkeypatch.setenv("TEST_COMMUNITY_KEY", "sk-ant-the-communitys-key")
         self._configure(anthropic_api_key_env_var="TEST_COMMUNITY_KEY")
         self.now = datetime(2026, 3, 10, 12, tzinfo=UTC)
-        gate = DailySpendGate(lambda: self.now)
-        monkeypatch.setattr(community_module, "_daily_spend_gate", gate)
+        gate = SpendGate(lambda: self.now)
+        monkeypatch.setattr(community_module, "_spend_gate", gate)
 
     @pytest.fixture
     def reads(self, monkeypatch) -> list[None]:
@@ -1374,6 +1374,14 @@ class TestTheDailyBudget:
     def test_over_the_limit_there_is_no_tool(self, client, rig, route, stream):
         self._spent(self.LIMIT + 1)
         self._ask(client, route, stream=stream)
+        assert self._was_offered(rig) is False
+
+    def test_the_months_limit_withholds_it_too(self, client, rig):
+        self._configure(budget=BudgetConfig(daily_limit_usd=5.0, monthly_limit_usd=50.0))
+        self.now -= timedelta(days=3)
+        self._spent(50.0)
+        self.now += timedelta(days=3)
+        self._ask(client)
         assert self._was_offered(rig) is False
 
     @every_way

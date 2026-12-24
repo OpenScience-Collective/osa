@@ -149,7 +149,7 @@ from src.core.services.stream_retry import RetryState, astream_events_with_retry
 from src.knowledge.db import active_mirror_context, get_active_mirror
 from src.knowledge.mirror import get_mirror
 from src.knowledge.search import FAQResult, get_citation_stats, list_faq_entries
-from src.metrics.budget import DailySpendGate
+from src.metrics.budget import SpendGate
 from src.metrics.cost import COST_BLOCK_THRESHOLD, COST_WARN_THRESHOLD, MODEL_PRICING, estimate_cost
 from src.metrics.db import (
     PEER_ROW_MARK,
@@ -2550,8 +2550,8 @@ class PeerSpend:
         return self.calls_started - self.model_runs.runs + self.model_runs.without_usage
 
 
-#: Whether a community's budget for today is spent, for the runs that could ask a peer.
-_daily_spend_gate = DailySpendGate()
+#: Whether a community's budget for the day or the month is spent, for the runs that could ask a peer.
+_spend_gate = SpendGate()
 
 
 @dataclass
@@ -2608,7 +2608,7 @@ class PeerLedger:
         config = registry.get_community_config(self.community_id)
         if config is None or config.budget is None:
             return
-        self.budget_spent = await _daily_spend_gate.is_spent(self.community_id, config.budget)
+        self.budget_spent = await _spend_gate.is_spent(self.community_id, config.budget)
 
     def row_id(self, spend: PeerSpend) -> str:
         """The ``request_id`` of the peer's row."""
@@ -2979,7 +2979,8 @@ def create_community_assistant(
         additional_instructions: Extra text for the system prompt.
         peer_ledger: Where the peers this assistant asks are accounted for. With one, and
             ``Settings.ask_community_enabled``, the assistant gets the ``ask_community``
-            tool, unless the community's daily budget is spent (``PeerLedger.check_budget``);
+            tool, unless the community's budget for the day or the month is spent
+            (``PeerLedger.check_budget``);
             without one it cannot ask a peer.
 
     Returns:

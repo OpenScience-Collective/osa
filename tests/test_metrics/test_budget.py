@@ -17,7 +17,7 @@ from src.metrics.budget import (
     SPEND_CACHE_SECONDS,
     SPEND_WAIT_SECONDS,
     BudgetStatus,
-    DailySpendGate,
+    SpendGate,
     check_budget,
     daily_spend_usd,
     monthly_spend_usd,
@@ -505,14 +505,14 @@ class TestSpend:
 
 
 @pytest.mark.usefixtures("data_dir")
-class TestDailySpendGate:
+class TestSpendGate:
     @pytest.fixture
     def clock(self) -> Clock:
         return Clock()
 
     @pytest.fixture
-    def gate(self, clock) -> DailySpendGate:
-        return DailySpendGate(clock)
+    def gate(self, clock) -> SpendGate:
+        return SpendGate(clock)
 
     @pytest.fixture
     def opened_on(self, monkeypatch) -> list[str]:
@@ -541,6 +541,41 @@ class TestDailySpendGate:
         _spend(9.0, at=NOON - timedelta(days=1))
         assert await gate.is_spent("hed", _make_config(daily=5.0)) is False
 
+    @pytest.mark.parametrize(("earlier", "spent"), [(47.99, False), (48.0, True)])
+    async def test_the_months_limit_withholds_too(self, gate, earlier, spent):
+        """With little spent today, and what was spent last month left out."""
+        _spend(earlier, at=NOON - timedelta(days=5))
+        _spend(90.0, at=NOON - timedelta(days=NOON.day))
+        _spend(2.0)
+        assert await gate.is_spent("hed", _make_config(daily=5.0, monthly=50.0)) is spent
+
+    async def test_a_new_month_starts_from_nothing(self, gate, clock):
+        clock.now = datetime(2026, 3, 31, 23, 59, 59, tzinfo=UTC)
+        _spend(60.0, at=datetime(2026, 3, 20, tzinfo=UTC))
+        config = _make_config(daily=5.0, monthly=50.0)
+        assert await gate.is_spent("hed", config) is True
+        clock.now += timedelta(seconds=1)
+        assert await gate.is_spent("hed", config) is False
+
+    async def test_a_readers_own_key_reaches_neither_limit(self, gate):
+        _spend(90.0, key_source="byok")
+        assert await gate.is_spent("hed", _make_config(daily=5.0, monthly=50.0)) is False
+
+    @pytest.mark.parametrize(
+        ("today", "earlier", "said"),
+        [
+            (1.0, 49.0, "limit: monthly ($50.0000 of $50.00);"),
+            (6.0, 45.0, "limit: daily ($6.0000 of $5.00) and monthly ($51.0000 of $50.00);"),
+        ],
+    )
+    async def test_the_log_says_which_limit(self, gate, caplog, today, earlier, said):
+        _spend(today)
+        _spend(earlier, at=NOON - timedelta(days=5))
+        with caplog.at_level(logging.INFO, logger=budget_module.__name__):
+            await gate.is_spent("hed", _make_config(daily=5.0, monthly=50.0))
+        (record,) = caplog.records
+        assert said in record.getMessage()
+
     async def test_the_spend_is_summed_once_per_cache_period(self, gate, clock, opened_on):
         config = _make_config(daily=5.0)
         assert await gate.is_spent("hed", config) is False
@@ -566,7 +601,7 @@ class TestDailySpendGate:
         config = _make_config(daily=5.0)
         await asyncio.gather(*(gate.is_spent("hed", config) for _ in range(5)))
         (thread,) = opened_on
-        assert thread.startswith("daily-spend")
+        assert thread.startswith("budget-spend")
 
     async def test_a_spent_budget_is_logged_once_per_cache_period(self, gate, clock, caplog):
         _spend(6.0)
@@ -576,7 +611,7 @@ class TestDailySpendGate:
                 await gate.is_spent("hed", config)
             (record,) = caplog.records
             assert "hed" in record.getMessage()
-            assert "$6.0000" in record.getMessage() and "$5.00" in record.getMessage()
+            assert "budget limit: daily ($6.0000 of $5.00);" in record.getMessage()
 
             clock.now += CACHE_PERIOD
             await gate.is_spent("hed", config)
@@ -592,7 +627,7 @@ class TestDailySpendGate:
                 assert await gate.is_spent("hed", config) is False
             assert len(opened_on) == 1
             (record,) = caplog.records
-            assert "Could not read today's spend of community hed" in record.getMessage()
+            assert "Could not read the spend of community hed" in record.getMessage()
 
             clock.now += CACHE_PERIOD
             assert await gate.is_spent("hed", config) is False

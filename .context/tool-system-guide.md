@@ -1055,21 +1055,21 @@ The guide above is about QP. This section is about a server-side tool of OSA its
 
 With `ASK_COMMUNITY_ENABLED=true`, every assistant gets `ask_community(community_id, question)`, and the "Other OSA assistants" section of its prompt says to call it and gives each community's id.
 Off (the default), there is no tool and the prompt only refers the reader.
-The same holds while the community's spend today is at or over its `budget.daily_limit_usd`, unless the request is on the caller's own key.
+The same holds while the community's spend is at or over its `budget.daily_limit_usd` for the UTC day or its `budget.monthly_limit_usd` for the UTC month, unless the request is on the caller's own key.
 
 | Part | Where |
 | --- | --- |
 | The tool, its limits, the isolation, the shape of the result | `src/tools/peers.py` |
 | Running a peer on the request's credential and model (`_create_peer_tool`) | `src/api/routers/community.py` |
 | Accounting: one metrics row per peer run, and the usage the reader sees (`PeerLedger`) | `src/api/routers/community.py` |
-| Whether today's budget is spent, from a sum cached for 60 s (`DailySpendGate`) | `src/metrics/budget.py` |
+| Whether the day's or the month's budget is spent, from sums cached for 60 s (`SpendGate`) | `src/metrics/budget.py` |
 | The prompt section | `_format_other_assistants_section` in `src/assistants/community.py` |
 
 What to know before changing it:
 
 - **Bind it through `create_community_assistant(peer_ledger=...)`.**
   Without a ledger there is no tool, so a new caller cannot spend on peers without accounting for them.
-  Await `ledger.check_budget(byok)` first: that is what applies the daily budget, and a caller that leaves it out is not capped.
+  Await `ledger.check_budget(byok)` first: that is what applies the budget, and a caller that leaves it out is not capped.
 - **A tool belongs to one run, the two calls to the reply.**
   The count is a `PeerCalls` on the ledger; whoever starts the reply's next run passes it on (`PendingClientCall.peer_calls_made`, the handover).
 - **Whoever runs the caller stops its peers**, with `ledger.calls.stop()` in the `finally`: a tool that raises does not cancel the tools beside it.
