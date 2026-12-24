@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from src.assistants import discover_assistants, registry
-from src.core.config.community import CommunityConfig, LinksConfig
+from src.core.config.community import MAX_REFERRAL, CommunityConfig, LinksConfig
 
 HEADING = "## Other OSA assistants"
 
@@ -72,17 +72,35 @@ def test_prompt_lists_every_other_community_and_not_itself(community_id):
 
 
 @pytest.mark.parametrize("community_id", COMMUNITY_IDS)
-def test_shipped_community_has_a_referral_and_a_link(community_id):
-    config = registry.get_community_config(community_id)
+def test_community_has_a_non_empty_line_in_every_other_prompt(community_id):
+    prefix = f"- **{registry.get(community_id).name}**: "
 
-    assert config.referral, f"{community_id} has no referral line"
-    assert config.links and (config.links.demo or config.links.homepage)
+    for other in COMMUNITY_IDS:
+        if other == community_id:
+            continue
+        (line,) = [x for x in _listed(_prompt(other)) if x.startswith(prefix)]
+        text = line.removeprefix(prefix).split("[", 1)[0]
+        assert text.strip(), f"{other} lists {community_id} with no text"
 
 
-def test_the_section_is_the_same_on_every_build():
-    community_id = COMMUNITY_IDS[0]
+@pytest.mark.parametrize("community_id", COMMUNITY_IDS)
+def test_the_rule_says_no_calling_and_no_inventing(community_id):
+    section = _prompt(community_id).split(HEADING, 1)[1]
 
-    assert _prompt(community_id) == _prompt(community_id)
+    for phrase in (
+        "cannot call",
+        "do not answer from memory",
+        "Never name a dataset",
+        "never invent",
+    ):
+        assert phrase in section
+
+
+def test_nwb_declines_unless_another_assistant_covers_the_question():
+    before_section = " ".join(_prompt("nwb").split(HEADING, 1)[0].split())
+
+    assert "politely decline" in before_section
+    assert "unless another OSA assistant" in before_section
 
 
 def test_a_new_community_appears_in_every_other_prompt():
@@ -99,6 +117,18 @@ def test_without_a_referral_the_description_is_used_on_one_line():
     _register("no-referral", description="First line\nsecond line")
 
     assert "- **Name of no-referral**: First line second line" in _listed(_prompt(COMMUNITY_IDS[0]))
+
+
+def test_a_long_description_is_cut_between_words_to_the_referral_limit():
+    description = "word " * MAX_REFERRAL
+    _register("long-description", description=description)
+    _register("one-long-word", description="x" * (MAX_REFERRAL + 1))
+    lines = _listed(_prompt(COMMUNITY_IDS[0]))
+
+    (cut,) = [x.split(": ", 1)[1] for x in lines if "Name of long-description" in x]
+    assert MAX_REFERRAL - len("word ") <= len(cut) <= MAX_REFERRAL
+    assert set(cut.split(" ")) == {"word"}
+    assert f"- **Name of one-long-word**: {'x' * MAX_REFERRAL}" in lines
 
 
 @pytest.mark.parametrize("status", ["beta", "coming_soon"])

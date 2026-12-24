@@ -25,6 +25,7 @@ from src.assistants.registry import AssistantInfo, registry
 from src.core.config.community import (
     EXECUTE_CODE_TOOL_NAME,
     GET_PROCEDURE_TOOL_NAME,
+    MAX_REFERRAL,
     PROPOSE_PLAN_TOOL_NAME,
     CommunityConfig,
     Tier,
@@ -145,10 +146,19 @@ def referral_link(info: AssistantInfo) -> tuple[str, str] | None:
     return None
 
 
+def _shorten(text: str, limit: int) -> str:
+    """The text on one line, cut at the last word boundary within ``limit`` characters."""
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return text
+    # A first word longer than the limit has no boundary to cut at, hence the last slice.
+    return text[: limit + 1].rsplit(" ", 1)[0][:limit]
+
+
 def _format_referral_line(info: AssistantInfo) -> str:
     """One community's line in the other assistants' prompts: name, what it covers, link."""
     config = info.community_config
-    text = (config.referral if config else None) or " ".join(info.description.split())
+    text = (config.referral if config else None) or _shorten(info.description, MAX_REFERRAL)
     line = f"- **{info.name}**: {text}"
     link = referral_link(info)
     return f"{line} [{link[0]}]({link[1]})" if link else line
@@ -836,8 +846,9 @@ class CommunityAssistant(ToolAgent):
             "These are separate assistants for other communities. You cannot call them.\n\n"
             + "\n".join(lines)
             + "\n\n"
-            "Answer the part of a question that you cover. When another assistant covers the "
-            "question better, say so in one sentence and give its link from this list. Never "
+            "Answer the part of a question that you cover. For a part that another assistant "
+            "covers better, do not answer from memory: say in one sentence which assistant to "
+            "ask and give its link from this list. Never name a dataset from memory, and never "
             "invent a dataset, an identifier or a link. Do not refer the reader for a question "
             "you cover."
         )

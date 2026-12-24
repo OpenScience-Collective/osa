@@ -20,6 +20,7 @@ default_model: haiku
 links:
   homepage: https://openneuropet.github.io/
   repository: https://github.com/openneuropet/
+  demo: https://demo.osc.earth/openneuropet
 
 # CORS origins for widget embedding
 cors_origins:

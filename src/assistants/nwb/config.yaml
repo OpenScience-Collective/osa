@@ -29,6 +29,7 @@ links:
   homepage: https://nwb.org
   documentation: https://nwb-overview.readthedocs.io
   repository: https://github.com/NeurodataWithoutBorders
+  demo: https://demo.osc.earth/nwb
 widget:
   title: NWB Assistant
   initial_message: 'Hi! I''m the NWB Assistant. I can help with NWB, PyNWB, HDMF, NeuroConv, and NWB Inspector: creating and converting NWB files, fixing Inspector messages, and preparing data for DANDI.'
