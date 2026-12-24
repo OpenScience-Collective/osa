@@ -540,6 +540,9 @@ class PendingClientCall:
     #: How many other assistants the reply had asked when this call was parked, so the run
     #: that answers it shares the reply's limit (``src.tools.peers.MAX_PEER_CALLS``).
     peer_calls_made: int = 0
+    #: How long those took, in seconds, for the reply's limit on that
+    #: (``src.tools.peers.REPLY_PEER_TIME_S``).
+    peer_seconds_used: float = 0.0
 
     #: Keys the graph node must supply. Named here so a drift between the node and this
     #: reader is one error naming the missing key, rather than the two different silent
@@ -555,12 +558,14 @@ class PendingClientCall:
         runs_before: int = 0,
         code_runs_before: int = 0,
         peer_calls_made: int = 0,
+        peer_seconds_used: float = 0.0,
     ) -> PendingClientCall:
         """Build from the `pending_client_call` the graph node put in its state.
 
-        `carried_citations`, `runs_before`, `code_runs_before` and `peer_calls_made` are the
-        reply's state so far, which the graph does not hold; they are taken here so the parked call is
-        complete when it is built rather than patched afterwards.
+        `carried_citations`, `runs_before`, `code_runs_before`, `peer_calls_made` and
+        `peer_seconds_used` are the reply's state so far, which the graph does not hold; they
+        are taken here so the parked call is complete when it is built rather than patched
+        afterwards.
 
         Every key is required, and that strictness is the point. Reading `args` with a
         `.get(..., {})` default meant a renamed key parked a call with EMPTY arguments:
@@ -585,6 +590,7 @@ class PendingClientCall:
             runs_before=runs_before,
             code_runs_before=code_runs_before,
             peer_calls_made=peer_calls_made,
+            peer_seconds_used=peer_seconds_used,
         )
 
     @property

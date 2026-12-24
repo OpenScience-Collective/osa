@@ -19,6 +19,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import httpx
+import httpx2
 import pytest
 import respx
 from fastapi import FastAPI
@@ -41,14 +42,15 @@ from src.api.routers.community import (
 from src.api.security import resolve_byok
 from src.assistants import discover_assistants, registry
 from src.assistants.community import referral_link
-from src.core.config.community import ExtensionsConfig, McpServer, PythonPlugin
+from src.core.config.community import BudgetConfig, ExtensionsConfig, McpServer, PythonPlugin
+from src.core.services import stream_retry
 from src.core.services.anthropic_llm import create_anthropic_llm
 from src.core.services.anthropic_models import HAIKU, SONNET
 from src.core.services.tagged_citations import CITATION_INSTRUCTION
 from src.knowledge.db import active_mirror_context, get_active_mirror, init_db
 from src.knowledge.mirror import create_mirror
 from src.metrics import budget as budget_module
-from src.metrics.budget import SPEND_CACHE_SECONDS, DailySpendGate
+from src.metrics.budget import SPEND_CACHE_SECONDS, SpendGate
 from src.metrics.cost import estimate_cost
 from src.metrics.db import (
     PEER_ROW_MARK,
@@ -59,6 +61,7 @@ from src.metrics.db import (
     resolve_metrics_db_path,
 )
 from src.metrics.middleware import MetricsMiddleware
+from src.metrics.queries import get_community_summary
 from src.tools import fetcher as fetcher_module
 from src.tools import peers as peers_module
 from src.tools.fetcher import DocumentFetcher
@@ -991,6 +994,40 @@ START_ANALYSIS = [*_anthropic_call("start_analysis", "toolu_start", {"reason": "
 ASK_TWO = _calls((PEER, PEER_QUESTION), (OTHER_PEER, PEER_QUESTION))
 
 
+ASK_OTHER = _calls((OTHER_PEER, PEER_QUESTION))
+
+
+@pytest.fixture
+def takes(rig, monkeypatch) -> Callable[[float], None]:
+    """Makes each peer take so many seconds, on the peers' own clock, and then answer."""
+    now = [1000.0]
+    monkeypatch.setattr(peers_module, "_now", lambda: now[0])
+
+    def set_seconds(seconds: float) -> None:
+        def make_peer() -> StreamingScriptedChatModel:
+            now[0] += seconds
+            return StreamingScriptedChatModel(chunk_script=PEER_SCRIPT[1:])
+
+        rig.make_peer = make_peer
+
+    return set_seconds
+
+
+class TestTheTimeOfAReply:
+    @every_way
+    @pytest.mark.parametrize(("seconds", "peers"), [(20.0, 2), (52.0, 1)])
+    def test_a_second_call_needs_time_that_is_left(
+        self, client, rig, takes, route, stream, seconds, peers
+    ):
+        takes(seconds)
+        rig.caller_script = [ASK_PEER, ASK_OTHER, SAY_CALLER]
+
+        _post(client, route, stream=stream)
+
+        assert len(rig.peers) == peers
+        assert ("no time left" in str(rig.tool_replies[-1].content)) is (peers == 1)
+
+
 class TestAReplyOfSeveralRuns:
     """NEMAR's chat runs code in the browser and hands over to an analysis model; the two
     peer calls are the reply's, whichever of its runs makes them."""
@@ -1042,6 +1079,42 @@ class TestAReplyOfSeveralRuns:
         assert _events(response)[-1]["event"] == "done"
         assert len(rig.peers) == 2
         assert self._refused(rig) == 1
+
+    def test_a_resume_has_only_the_time_that_is_left(self, client, rig, takes):
+        takes(52.0)
+        rig.analysis_script = [ASK_PEER, EXECUTE, ASK_OTHER, SAY_CALLER]
+        parked = self._chat(client, "Plot the spectrum of on002718")[-1]
+        session = _get_session_store("nemar")[parked["session_id"]]
+        assert session.pending_call.peer_seconds_used == pytest.approx(52.0)
+        assert not any("peer" in key for key in parked)
+
+        response = client.post(
+            "/nemar/chat/resume",
+            headers=HEADERS,
+            json={
+                "session_id": parked["session_id"],
+                "client_tools": ["execute_code"],
+                "result": {"call_id": parked["call_id"], "status": "ok"},
+            },
+        )
+
+        assert _events(response)[-1]["event"] == "done"
+        assert len(rig.peers) == 1
+        assert "no time left" in str(rig.callers[SONNET].seen_message_lists[-1][-1].content)
+
+    @pytest.mark.parametrize("earlier_turn", [False, True])
+    def test_a_handover_has_only_the_time_that_is_left(self, client, rig, takes, earlier_turn):
+        takes(52.0)
+        first = [SAY_CALLER] if earlier_turn else []
+        rig.caller_script = [*first, ASK_PEER, START_ANALYSIS, scripted_reply(PROVIDER, "So far")]
+        rig.analysis_script = [ASK_OTHER, SAY_CALLER]
+        body = {"session_id": self._chat(client)[-1]["session_id"]} if earlier_turn else {}
+
+        done = self._chat(client, **body)[-1]
+
+        assert (done["event"], done["mode"]) == ("done", "analysis")
+        assert len(rig.peers) == 1
+        assert "no time left" in str(rig.callers[SONNET].seen_message_lists[-1][-1].content)
 
     @pytest.mark.parametrize("earlier_turn", [False, True])
     def test_a_handover_passes_the_count_on(self, client, rig, earlier_turn):
@@ -1148,7 +1221,7 @@ class TestPrivacy:
         assert len(rig.peers) == 1
 
         own, peer_rows = _own_and_peers()
-        row = peer_rows[":peer:hed"]
+        row = peer_rows[":peer:hed" if share else ":peer:1"]
         if not share:
             assert traced == {}
             for name in ("langfuse_trace_id", "tools_called", "conversation_id"):
@@ -1159,6 +1232,70 @@ class TestPrivacy:
         tags = {trace_id: [r["langfuse_tags"] for r in runs] for trace_id, runs in traced.items()}
         assert tags[own["langfuse_trace_id"]] == [[CALLER]]
         assert tags[row["langfuse_trace_id"]] == [[CALLER, "peer:hed"]]
+
+    @every_way
+    def test_no_row_of_an_opted_out_request_names_who_was_asked(self, client, rig, route, stream):
+        rig.caller_script = [
+            _calls((OTHER_PEER, PEER_QUESTION), (PEER, PEER_QUESTION)),
+            SAY_CALLER,
+        ]
+
+        _post(client, route, stream=stream, share_usage=False)
+
+        assert len(rig.peers) == 2
+        rows = _rows()
+        _own, peer_rows = _own_and_peers()
+        assert set(peer_rows) == {":peer:1", ":peer:2"}
+        for row in rows.values():
+            values = " ".join(str(value) for value in row.values()).lower()
+            for name in (PEER, OTHER_PEER, ASK_COMMUNITY_TOOL_NAME):
+                assert name not in values
+        # They are still told from requests, and still add their cost.
+        with metrics_connection() as conn:
+            stats = get_community_summary(CALLER, conn)
+        assert stats["total_requests"] == 1
+        assert stats["total_estimated_cost"] == pytest.approx(
+            sum(row["estimated_cost"] for row in rows.values()), abs=1e-4
+        )
+
+    def test_the_runs_of_an_opted_out_request_number_their_peers_together(self, enabled):  # noqa: ARG002
+        request = real_request("req-1")
+        request.state.share_usage = False
+        ids = []
+        for peer in (PEER, OTHER_PEER, PEER):
+            ledger = PeerLedger(request, CALLER, "/eeglab/chat", stream=True)
+            ids.append(ledger.row_id(ledger.open(peer, SimpleNamespace())))
+        assert ids == ["req-1:peer:1", "req-1:peer:2", "req-1:peer:3"]
+
+    @pytest.mark.parametrize("share", [True, False])
+    def test_a_log_line_with_the_requests_id_names_who_was_asked_only_when_shared(
+        self, client, rig, caplog, monkeypatch, share
+    ):
+        """A peer whose model call fails fast is tried again, and that is logged with the ids."""
+        monkeypatch.setattr(stream_retry, "RETRY_DELAY_SECONDS", 0.0)
+
+        class DropsOnce(StreamingScriptedChatModel):
+            def _stream(self, *args, **kwargs):
+                if not self.seen_message_lists:
+                    self.seen_message_lists.append([])
+                    raise httpx2.RemoteProtocolError("dropped")
+                yield from super()._stream(*args, **kwargs)
+
+        rig.make_peer = lambda: DropsOnce(chunk_script=[PEER_SCRIPT[1]])
+        caplog.set_level("INFO")
+
+        _post(client, "chat", stream=True, share_usage=share)
+
+        own, _peer_rows = _own_and_peers()
+        lines = [
+            f"{record.getMessage()} {getattr(record, 'community_id', '')}"
+            for record in caplog.records
+            if own["request_id"] in record.getMessage()
+        ]
+        assert any("Retrying" in line for line in lines), lines
+        assert any(f"community={PEER}" in line for line in lines) is share
+        if not share:
+            assert not any(PEER in line for line in lines)
 
 
 class TestTheSetting:
@@ -1239,8 +1376,8 @@ class TestTheSetting:
         assert ASK_COMMUNITY_TOOL_NAME not in [tool.name for tool in assistant.tools]
 
 
-class TestTheDailyBudget:
-    """A community that has spent its daily budget cannot ask; its assistant only refers."""
+class TestTheBudget:
+    """A community that has spent its budget cannot ask; its assistant only refers."""
 
     ORIGIN = SHIPPED[CALLER].community_config.cors_origins[0]
     LIMIT = SHIPPED[CALLER].community_config.budget.daily_limit_usd
@@ -1251,8 +1388,8 @@ class TestTheDailyBudget:
         monkeypatch.setenv("TEST_COMMUNITY_KEY", "sk-ant-the-communitys-key")
         self._configure(anthropic_api_key_env_var="TEST_COMMUNITY_KEY")
         self.now = datetime(2026, 3, 10, 12, tzinfo=UTC)
-        gate = DailySpendGate(lambda: self.now)
-        monkeypatch.setattr(community_module, "_daily_spend_gate", gate)
+        gate = SpendGate(lambda: self.now)
+        monkeypatch.setattr(community_module, "_spend_gate", gate)
 
     @pytest.fixture
     def reads(self, monkeypatch) -> list[None]:
@@ -1307,6 +1444,14 @@ class TestTheDailyBudget:
     def test_over_the_limit_there_is_no_tool(self, client, rig, route, stream):
         self._spent(self.LIMIT + 1)
         self._ask(client, route, stream=stream)
+        assert self._was_offered(rig) is False
+
+    def test_the_months_limit_withholds_it_too(self, client, rig):
+        self._configure(budget=BudgetConfig(daily_limit_usd=5.0, monthly_limit_usd=50.0))
+        self.now -= timedelta(days=3)
+        self._spent(50.0)
+        self.now += timedelta(days=3)
+        self._ask(client)
         assert self._was_offered(rig) is False
 
     @every_way

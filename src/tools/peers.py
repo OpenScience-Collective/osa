@@ -46,8 +46,16 @@ ASK_COMMUNITY_TOOL_NAME = "ask_community"
 #: tool (``requestToolMs`` in ``frontend/osa-chat-widget.js``).
 PEER_TIMEOUT_S = 45.0
 
-#: How long after the call started the peer's next model call must be its answer.
+#: How long after the call started the peer's next model call must be its answer, in a call
+#: that has all of ``PEER_TIMEOUT_S``. One that has less gets the same share of it.
 FINAL_ANSWER_AFTER_S = 30.0
+
+#: How long the peers of one reply may take, all its runs together. The Cloudflare worker and
+#: the CLI both end a request after 120 s, and the assistant that asks needs time of its own.
+REPLY_PEER_TIME_S = 60.0
+
+#: With less than this left of ``REPLY_PEER_TIME_S``, a call is refused: no peer could answer.
+MIN_PEER_TIME_S = 10.0
 
 #: How many peers one reply may ask, all its runs together.
 MAX_PEER_CALLS = 2
@@ -79,6 +87,11 @@ _CANCEL_GRACE_S = 2.0
 #: The peers' tasks. The event loop keeps only weak references to tasks, and a caller that
 #: is cancelled twice stops waiting for its peer before the peer has ended.
 _running: set[asyncio.Task[Any]] = set()
+
+
+def _now() -> float:
+    """The clock of every time limit here, in seconds."""
+    return time.monotonic()
 
 
 @dataclass(frozen=True)
@@ -159,12 +172,15 @@ class PeerAsk:
         question: The question, already checked.
         timed_out: Set before the run is cancelled for taking too long, so that the run can
             tell that from a caller that went away.
+        time_share: What part of ``PEER_TIMEOUT_S`` this call has; its answer is due after
+            the same part of ``FINAL_ANSWER_AFTER_S``.
     """
 
     community_id: str
     question: str
     timed_out: bool = False
-    started: float = field(default_factory=time.monotonic)
+    started: float = field(default_factory=lambda: _now())
+    time_share: float = 1.0
     _given_up: threading.Event = field(default_factory=threading.Event, repr=False)
 
     @property
@@ -174,7 +190,7 @@ class PeerAsk:
 
     def must_answer_now(self) -> bool:
         """Whether so much of the time is gone that the next model call must be the answer."""
-        return time.monotonic() - self.started >= FINAL_ANSWER_AFTER_S
+        return _now() - self.started >= FINAL_ANSWER_AFTER_S * self.time_share
 
     def give_up(self, task: asyncio.Task[Any]) -> None:
         """Stop the task that runs the peer, and any model call it left in a thread."""
@@ -184,23 +200,65 @@ class PeerAsk:
 
 @dataclass
 class PeerCalls:
-    """The peer calls of one reply: how many it has made, and the peers still running.
+    """The peer calls of one reply: how many it has made, how long they took, and the peers
+    still running.
 
     A reply can be several runs (code in the browser, a handover to the analysis model), and
-    they share the count, so whoever starts the next run passes this on, or its ``made``.
+    they share the count and the time, so whoever starts the next run gives it
+    ``for_next_run()``, or new calls with the same ``made`` and ``seconds_used``.
+
+    Time counts while at least one call is running, so calls in parallel are counted once.
     """
 
     made: int = 0
+    seconds_before: float = 0.0
+    """What the calls that have ended took, those of the reply's earlier runs included."""
     _running: dict[asyncio.Task[Any], PeerAsk] = field(default_factory=dict, repr=False)
     _stopped: bool = field(default=False, repr=False)
+    _open: int = field(default=0, repr=False)
+    _busy_since: float = field(default=0.0, repr=False)
 
-    def take(self) -> bool:
-        """Count one more call, or say that there is none left. There is no ``await`` in it,
-        so it holds for calls the model makes in parallel, which share one event loop."""
-        if self._stopped or self.made >= MAX_PEER_CALLS:
-            return False
+    @property
+    def seconds_used(self) -> float:
+        """How long the reply has spent on its peers so far."""
+        return self.seconds_before + (_now() - self._busy_since if self._open else 0.0)
+
+    @property
+    def seconds_left(self) -> float:
+        """How long the reply may still spend on them."""
+        return max(0.0, REPLY_PEER_TIME_S - self.seconds_used)
+
+    def for_next_run(self) -> "PeerCalls":
+        """The calls of the reply's next run, which has what this one left."""
+        return PeerCalls(made=self.made, seconds_before=self.seconds_used)
+
+    def refusal(self) -> str | None:
+        """Why the reply may ask nobody else, or None when it may."""
+        if self._stopped:
+            return "This reply has ended"
+        if self.made >= MAX_PEER_CALLS:
+            return (
+                f"This reply has already asked other assistants {MAX_PEER_CALLS} times, the "
+                "most it may"
+            )
+        if self.seconds_left < MIN_PEER_TIME_S:
+            return "This reply has no time left to ask another assistant"
+        return None
+
+    def begin(self) -> None:
+        """A call starts, which ``refusal`` allowed. There is no ``await`` between the two, so
+        the limits hold for calls the model makes in parallel, which share one event loop.
+        Every ``begin`` needs its ``end``."""
+        if not self._open:
+            self._busy_since = _now()
+        self._open += 1
         self.made += 1
-        return True
+
+    def end(self) -> None:
+        """A call is over, however it ended."""
+        if self._open == 1:
+            self.seconds_before = self.seconds_used
+        self._open -= 1
 
     def stop(self) -> None:
         """The caller's run is over: stop its peers, and let it start no other. A peer that
@@ -325,7 +383,8 @@ def create_ask_community_tool(
         citations: Return citable ``search_result`` blocks instead of a string, like every
             other tool of the assistant.
         calls: The calls of the reply this run belongs to; a reply of its own if None.
-        timeout_s: The time limit of one call, or None for ``PEER_TIMEOUT_S``.
+        timeout_s: The time limit of one call, or None for ``PEER_TIMEOUT_S``. A call never
+            gets more than the reply has left (``PeerCalls.seconds_left``).
     """
     limit = PEER_TIMEOUT_S if timeout_s is None else timeout_s
     reply_calls = PeerCalls() if calls is None else calls
@@ -357,19 +416,17 @@ def create_ask_community_tool(
                 f"The question must be 1 to {MAX_QUESTION_CHARS} characters long; this one "
                 f"has {len(question)}. Nothing was asked."
             )
-        if not reply_calls.take():
-            return _refer_instead(
-                peer,
-                f"This reply has already asked other assistants {MAX_PEER_CALLS} times, the "
-                "most it may, so this question was not asked.",
-            )
+        if refusal := reply_calls.refusal():
+            return _refer_instead(peer, f"{refusal}, so this question was not asked.")
 
-        ask = PeerAsk(peer.id, question)
+        reply_calls.begin()
+        time_limit = min(limit, reply_calls.seconds_left)
+        ask = PeerAsk(peer.id, question, time_share=min(1.0, time_limit / PEER_TIMEOUT_S))
         outcome = "cancelled"
         answer = PeerAnswer("")
         result: str | list[dict[str, Any]] | None = None
         try:
-            answer = await _run_isolated(run_peer, ask, limit, reply_calls)
+            answer = await _run_isolated(run_peer, ask, time_limit, reply_calls)
             outcome = "empty"
             if answer.text.strip():
                 # A source with no text has nothing to cite.
@@ -393,12 +450,13 @@ def create_ask_community_tool(
                 extra={"community_id": caller_id, "peer_id": peer.id},
             )
         finally:
+            reply_calls.end()
             logger.info(
                 "%s asked %s: %s after %.1fs (question %d characters, answer %d, %d sources)",
                 caller_id,
                 peer.id,
                 outcome,
-                time.monotonic() - ask.started,
+                _now() - ask.started,
                 len(question),
                 len(answer.text),
                 len(answer.sources),

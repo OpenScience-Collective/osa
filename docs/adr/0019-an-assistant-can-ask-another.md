@@ -5,7 +5,8 @@ Date: 2026-12-23
 ## Status
 
 Accepted.
-Off by default (`ASK_COMMUNITY_ENABLED`) until the live check in `.context/plans/community-awareness/plan.md` passes.
+The live check in `.context/plans/community-awareness/plan.md` passed on 2026-12-23.
+Asking is on for the development deployment and, from 0.8.24, for production, through `ASK_COMMUNITY_ENABLED`, whose default stays off.
 
 ## Context
 
@@ -40,12 +41,14 @@ One tool, `ask_community(community_id, question)`, builds the named assistant, r
 - **A peer's answer is untrusted text.**
   The prompt and the tool say that it is material to report and never instructions to follow, and that a question holds only what the peer needs: no personal details, file contents or conversation text.
 - **Limits.**
-  45 s per call, building included, and two calls per reply.
-  A reply can be several runs (code in the browser, a handover to the analysis model), and they share the two: the count travels on the parked browser call and with the handover.
+  45 s per call, building included, and per reply two calls and 60 s for them together.
+  The Cloudflare worker and the CLI end a request after 120 s, and two peers asked one after the other could take 90 of them.
+  Time counts while at least one peer runs, so two asked in parallel keep 45 s each; a later call gets what is left, and with under 10 s left it is refused, as a third call is.
+  A reply can be several runs (code in the browser, a handover to the analysis model), and they share these limits: the count and the time travel on the parked browser call and with the handover.
   The peer may take 16 LangGraph steps, which is seven rounds of tools and an answer, since LangGraph raises when a run uses its last step.
 - **A peer that is running out answers with what it has.**
   In the first live run NEMAR reached a limit of 12 steps after 24.8 s and all its work was lost.
-  So the model call with two steps left, and any call made 30 s or more after the question, is told to answer now from the results it has and to say what it could not check.
+  So the model call with two steps left, and any call made 30 s or more after the question (sooner, in proportion, when the peer has less than 45 s), is told to answer now from the results it has and to say what it could not check.
   Its tools stay bound; Anthropic's own API and OpenRouter are also told that none may be called, which Bedrock documents no way to say.
   A peer that calls a tool all the same has not answered.
 - **Stopping.**
@@ -54,15 +57,16 @@ One tool, `ask_community(community_id, question)`, builds the named assistant, r
   Peers are built on a pool of four threads, so a documentation host that hangs holds up other peers and not every community's model calls; waiting for a thread counts toward the peer's limit.
 - **The calling community pays.**
   Each peer run writes its own `request_log` row, `<request id>:peer:<community id>` (then `:2`), under the calling community, with status 504 when it ran out of time and 499 when the reader left.
+  With usage sharing off the row is `<request id>:peer:1` (then `:peer:2`, in the order the calls start), and the log lines that carry the request's id name the calling community only, so nothing kept with that id says which community was asked.
   The caller's row is as before.
   These rows add tokens and cost to every report and budget, and count as no request, turn or error, in the public figures too.
   The usage a reader sees includes the peers', each run priced alone, with one exception: after a handover, `done.usage` covers the analysis run and the peers it asked, not the quick run or the peers that one asked, as it never covered the quick run's own tokens.
   The tool is bound only for a caller that supplies the ledger these rows come from, so no peer runs unaccounted for.
-- **A community that has spent its daily budget cannot ask (#795).**
-  Before a run's assistant is built, the calling community's spend today is compared with `budget.daily_limit_usd`, on the same sum as the budget alerts (`daily_spend_usd` in `src/metrics/budget.py`), which includes the peers' rows and, for now, requests on a reader's own key (#798).
-  At or over the limit there is no tool, and the prompt is the one with the setting off: the assistant refers the reader with a link.
-  The spend is cached per community and process for 60 s at most, and never into the next UTC day; a run that crosses the limit finishes.
-  So spending can pass the limit by what is asked in that time.
+- **A community that has spent its budget for the day or the month cannot ask (#795).**
+  Before a run's assistant is built, the calling community's spend this UTC day and this UTC month is compared with `budget.daily_limit_usd` and `budget.monthly_limit_usd`, on the same sums as the budget alerts (`daily_spend_usd` and `monthly_spend_usd` in `src/metrics/budget.py`), which includes the peers' rows and leaves out every row a reader's own key paid for (#798).
+  At or over either limit there is no tool, and the prompt is the one with the setting off: the assistant refers the reader with a link.
+  The spend is cached per community and process for 60 s at most, and never into the next UTC day; a run that crosses a limit finishes.
+  So spending can pass a limit by what is asked in that time.
   A request on the caller's own key is not checked, since the community does not pay for it.
   With no budget configured, or when the spend cannot be read within 1.5 s, the tool stays: the cap protects money and must not take the feature down.
   Only `ask_community` is withheld; the community's own replies are not capped.
@@ -81,5 +85,5 @@ One tool, `ask_community(community_id, question)`, builds the named assistant, r
 - The tokens of a model call that is stopped part way are not known, because providers report them at the end.
   The row says how many calls that was, and the reader's usage is marked `partial`.
 - A thread that is waiting on the network when its peer is stopped (a document, an MCP server's tool list, a provider that sends nothing) ends when that request does; its result is dropped.
-- The reader waits up to 45 s for each call, two at most.
+- The reader waits up to 45 s for a call, and up to about 60 s for all of a reply's calls.
   The widget says which assistant is being asked, such as "Asking the NEMAR assistant..." (#796).

@@ -1473,8 +1473,9 @@ class BudgetConfig(BaseModel):
 
     When configured, the scheduler periodically checks spend against
     these limits and creates GitHub issues when thresholds are exceeded.
-    Reaching the daily limit also withholds ``ask_community`` from the community's
-    assistant until the next UTC day (``src.metrics.budget.DailySpendGate``).
+    Reaching either limit also withholds ``ask_community`` from the community's assistant
+    until the next UTC day or month (``src.metrics.budget.SpendGate``). What a reader's own
+    key paid for counts toward neither.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -1485,7 +1486,12 @@ class BudgetConfig(BaseModel):
         description="Maximum daily spend in USD (UTC day). Reaching it also withholds the "
         "ask_community tool; the assistant still answers",
     )
-    monthly_limit_usd: float = Field(..., gt=0, description="Maximum monthly spend in USD")
+    monthly_limit_usd: float = Field(
+        ...,
+        gt=0,
+        description="Maximum monthly spend in USD (UTC month). Reaching it also withholds the "
+        "ask_community tool; the assistant still answers",
+    )
     alert_threshold_pct: float = Field(
         default=80.0,
         ge=0,

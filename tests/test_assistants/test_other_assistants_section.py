@@ -101,6 +101,8 @@ def test_nwb_declines_unless_another_assistant_covers_the_question():
 
     assert "politely decline" in before_section
     assert "unless another OSA assistant" in before_section
+    # The section says whether to ask that assistant or to refer the reader to it.
+    assert "then follow the rules of the section that lists it" in before_section
 
 
 def test_a_new_community_appears_in_every_other_prompt():

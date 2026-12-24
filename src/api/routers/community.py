@@ -149,7 +149,7 @@ from src.core.services.stream_retry import RetryState, astream_events_with_retry
 from src.knowledge.db import active_mirror_context, get_active_mirror
 from src.knowledge.mirror import get_mirror
 from src.knowledge.search import FAQResult, get_citation_stats, list_faq_entries
-from src.metrics.budget import DailySpendGate
+from src.metrics.budget import SpendGate
 from src.metrics.cost import COST_BLOCK_THRESHOLD, COST_WARN_THRESHOLD, MODEL_PRICING, estimate_cost
 from src.metrics.db import (
     PEER_ROW_MARK,
@@ -2550,8 +2550,8 @@ class PeerSpend:
         return self.calls_started - self.model_runs.runs + self.model_runs.without_usage
 
 
-#: Whether a community's budget for today is spent, for the runs that could ask a peer.
-_daily_spend_gate = DailySpendGate()
+#: Whether a community's budget for the day or the month is spent, for the runs that could ask a peer.
+_spend_gate = SpendGate()
 
 
 @dataclass
@@ -2565,7 +2565,9 @@ class PeerLedger:
     so that no peer outlives the run. ``calls`` is the reply's, shared by its runs.
 
     A peer's row is ``<request id>:peer:<peer id>`` (then ``:2`` for the second time the
-    request asks the same one), under the calling community, which pays. The queries that count
+    request asks the same one), under the calling community, which pays. When the reader turned
+    usage sharing off, nothing kept with the request's id may name the community asked, so the
+    row is ``<request id>:peer:1``, then ``:peer:2``, in the order the calls start. The queries that count
     requests leave these rows out (``PEER_ROW_MARK``) and those that add up cost do not. Writing it never
     touches ``request.state.metrics_logged``: the request still owes its own row, which the
     metrics middleware writes when the request is not streamed.
@@ -2606,7 +2608,7 @@ class PeerLedger:
         config = registry.get_community_config(self.community_id)
         if config is None or config.budget is None:
             return
-        self.budget_spent = await _daily_spend_gate.is_spent(self.community_id, config.budget)
+        self.budget_spent = await _spend_gate.is_spent(self.community_id, config.budget)
 
     def row_id(self, spend: PeerSpend) -> str:
         """The ``request_id`` of the peer's row."""
@@ -2615,11 +2617,11 @@ class PeerLedger:
     def open(self, peer_id: str, route: RequestRoute) -> PeerSpend:
         """Start accounting for one run of a peer."""
         times = self._times_asked[peer_id] = self._times_asked.get(peer_id, 0) + 1
-        spend = PeerSpend(
-            peer_id=peer_id,
-            route=route,
-            row_suffix=f"{PEER_ROW_MARK}{peer_id}" + (f":{times}" if times > 1 else ""),
-        )
+        if _shares_usage(self.http_request):
+            asked = peer_id + (f":{times}" if times > 1 else "")
+        else:
+            asked = str(sum(self._times_asked.values()))
+        spend = PeerSpend(peer_id=peer_id, route=route, row_suffix=f"{PEER_ROW_MARK}{asked}")
         self.spends.append(spend)
         return spend
 
@@ -2853,7 +2855,11 @@ def _create_peer_tool(
                         assistant.build_graph(),
                         state,
                         config,
-                        community_id=ask.community_id,
+                        # For its log lines, which carry the request and session ids: with
+                        # usage sharing off they may not say which community was asked.
+                        community_id=(
+                            ask.community_id if _shares_usage(ledger.http_request) else community_id
+                        ),
                         model=route.model,
                         endpoint=ledger.endpoint,
                         request_id=ledger.row_id(spend),
@@ -2973,7 +2979,8 @@ def create_community_assistant(
         additional_instructions: Extra text for the system prompt.
         peer_ledger: Where the peers this assistant asks are accounted for. With one, and
             ``Settings.ask_community_enabled``, the assistant gets the ``ask_community``
-            tool, unless the community's daily budget is spent (``PeerLedger.check_budget``);
+            tool, unless the community's budget for the day or the month is spent
+            (``PeerLedger.check_budget``);
             without one it cannot ask a peer.
 
     Returns:
@@ -4392,7 +4399,9 @@ def create_community_router(community_id: str) -> APIRouter:
                 carried_citations=pending.carried_citations,
                 browser_runs_answered=pending.runs_after_answer,
                 code_runs_answered=pending.code_runs_after_answer,
-                peer_calls=PeerCalls(made=pending.peer_calls_made),
+                peer_calls=PeerCalls(
+                    made=pending.peer_calls_made, seconds_before=pending.peer_seconds_used
+                ),
             ),
             media_type="text/event-stream",
             headers={
@@ -5849,6 +5858,7 @@ def _finish_with_tool_request(
     runs_before: int = 0,
     code_runs_before: int = 0,
     peer_calls_made: int = 0,
+    peer_seconds_used: float = 0.0,
     usage: dict[str, Any] | None = None,
 ) -> Iterator[str]:
     """End run 1 on a browser call: adopt the history, park the call, ask the client to run it.
@@ -5870,8 +5880,8 @@ def _finish_with_tool_request(
     # dead with no way to repair it, because `abandon_pending_call` has nothing to
     # abandon. Build the call first and let it raise while the session is untouched.
     #
-    # The citations, the run count and the peer calls travel with the parked call, so the run that
-    # answers it continues the reply's numbering and knows its remaining budget.
+    # The citations, the run count, and the peer calls and their time travel with the parked
+    # call, so the run that answers it continues the reply's numbering and knows what is left.
     # `content` is this run's text with its markers normalized, which the reader would
     # otherwise only ever have in its raw streamed form.
     pending = PendingClientCall.from_state(
@@ -5880,6 +5890,7 @@ def _finish_with_tool_request(
         runs_before=runs_before,
         code_runs_before=code_runs_before,
         peer_calls_made=peer_calls_made,
+        peer_seconds_used=peer_seconds_used,
     )
     session.replace_history(final_state.get("messages", []) if final_state else [])
     session.set_pending_call(pending)
@@ -5990,9 +6001,9 @@ async def _stream_chat_response(
     reply (`PendingClientCall.runs_code`): a reply with one is shown even when it ends
     with no text, so it is what decides whether an empty ending is an error.
 
-    `peer_calls` is what the reply's earlier runs have used of its limit on asking other
-    assistants (`MAX_PEER_CALLS`): a resume gets it from the parked call, and the analysis run
-    of a handover from the quick run. None for a reply that starts here.
+    `peer_calls` is what the reply's earlier runs have used of its limits on asking other
+    assistants (`MAX_PEER_CALLS` and `REPLY_PEER_TIME_S`): a resume gets it from the parked call, and
+    the analysis run of a handover from the quick run. None for a reply that starts here.
 
     `turn_claimed` is True when the caller already holds `session`'s turn (`begin_turn`):
     a handover claims the session it opens, and a first message that calls
@@ -6135,7 +6146,7 @@ async def _stream_chat_response(
                 declared_client_tools=declared_client_tools,
                 endpoint=endpoint,
                 turn_claimed=True,
-                peer_calls=PeerCalls(made=peers.calls.made),
+                peer_calls=peers.calls.for_next_run(),
             )
 
         quick_row_logged = False
@@ -6434,6 +6445,7 @@ async def _stream_chat_response(
                 runs_before=browser_runs_answered,
                 code_runs_before=code_runs_answered,
                 peer_calls_made=peers.calls.made,
+                peer_seconds_used=peers.calls.seconds_used,
                 usage=_usage_for_event(
                     awm,
                     input_tokens=total_input_tokens,
