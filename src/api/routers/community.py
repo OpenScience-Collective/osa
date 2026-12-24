@@ -172,6 +172,7 @@ from src.metrics.queries import (
 from src.metrics.reply_usage import USAGE_FIELD_DESCRIPTION, ReplyUsage, reply_usage
 from src.tools.client_tools import client_tools_disabled
 from src.tools.peers import (
+    ASK_COMMUNITY_TOOL_NAME,
     FINAL_ANSWER_INSTRUCTION,
     PEER_FINAL_MODEL_CALL,
     PEER_RECURSION_LIMIT,
@@ -2734,6 +2735,15 @@ def _no_tool_call_kwargs(choice: ProviderChoice) -> dict[str, Any]:
     return {"tool_choice": {"type": "none"} if choice.provider == "anthropic" else "none"}
 
 
+def _peers_of(community_id: str) -> list[Peer]:
+    """The assistants that a community's assistant may ask: every other available one."""
+    return [
+        Peer(id=info.id, name=info.name, link=link[1] if (link := referral_link(info)) else None)
+        for info in registry.list_available()
+        if info.id != community_id
+    ]
+
+
 def _create_peer_tool(
     community_id: str,
     route: RequestRoute,
@@ -2764,15 +2774,6 @@ def _create_peer_tool(
         if mirror_id and mirror and peer_id in mirror.community_ids:
             return active_mirror_context(mirror_id)
         return contextlib.nullcontext()
-
-    def available() -> list[Peer]:
-        return [
-            Peer(
-                id=info.id, name=info.name, link=link[1] if (link := referral_link(info)) else None
-            )
-            for info in registry.list_available()
-            if info.id != community_id
-        ]
 
     def build(peer_id: str) -> CommunityAssistant:
         config = registry.get_community_config(peer_id)
@@ -2874,11 +2875,11 @@ def _create_peer_tool(
         finally:
             ledger.close(spend, status_code=status_code, error_message=error_message)
 
-    if not available():
+    if not _peers_of(community_id):
         return None
     return create_ask_community_tool(
         caller_id=community_id,
-        available=available,
+        available=lambda: _peers_of(community_id),
         run_peer=run_peer,
         citations=route.choice.cites_sources,
         calls=ledger.calls,
@@ -4906,6 +4907,24 @@ def _sse_safe_tool_output(tool_output: Any) -> str:
     return "\n".join(parts)
 
 
+def _tool_start_sse_event(community_id: str, tool_name: str, tool_input: Any) -> dict[str, Any]:
+    """The `tool_start` event of a tool that `community_id`'s assistant runs.
+
+    That of `ask_community` also names the assistant being asked, in `community_name`, so
+    that a client can say so without knowing the registry. An id that the tool will refuse
+    has no name to give, and the field is left out.
+    """
+    args = tool_input if isinstance(tool_input, dict) else {}
+    event: dict[str, Any] = {"event": "tool_start", "name": tool_name, "input": args}
+    if tool_name == ASK_COMMUNITY_TOOL_NAME:
+        # Compared as the tool compares it.
+        asked = str(args.get("community_id", "")).strip()
+        name = next((p.short_name for p in _peers_of(community_id) if p.id == asked), "")
+        if name:
+            event["community_name"] = name
+    return event
+
+
 #: The longest tool name a `tool_call` event carries. The name is the model's output,
 #: not a value this server chose, so it is bounded before it goes to the client.
 _TOOL_CALL_NAME_MAX_CHARS = 128
@@ -5446,6 +5465,7 @@ async def _stream_ask_response(
         data: {"event": "thinking"}
         data: {"event": "tool_call", "name": "tool_name"}
         data: {"event": "tool_start", "name": "tool_name", "input": {...}}
+               (`ask_community` adds `community_name`, see _tool_start_sse_event)
         data: {"event": "tool_end", "name": "tool_name", "output": {...}}
         data: {"event": "citation", "marker": 1, "source": "...", "title": "...", "cited_text": "..."}
         data: {"event": "warning", "message": "...", "code": "cut_off"}  (optional, before done;
@@ -5574,11 +5594,7 @@ async def _stream_ask_response(
                 tool_name = event.get("name", "")
                 if tool_name:
                     tools_called.append(tool_name)
-                sse_event = {
-                    "event": "tool_start",
-                    "name": tool_name,
-                    "input": tool_input if isinstance(tool_input, dict) else {},
-                }
+                sse_event = _tool_start_sse_event(community_id, tool_name, tool_input)
                 yield f"data: {json.dumps(sse_event)}\n\n"
 
             elif kind == "on_tool_end":
@@ -5869,6 +5885,7 @@ async def _stream_chat_response(
         data: {"event": "thinking"}
         data: {"event": "tool_call", "name": "tool_name"}
         data: {"event": "tool_start", "name": "tool_name", "input": {...}}
+               (`ask_community` adds `community_name`, see _tool_start_sse_event)
         data: {"event": "tool_end", "name": "tool_name", "output": {...}}
         data: {"event": "session", "session_id": "..."}  (sent first)
         data: {"event": "handover", "stage": "summarizing"}
@@ -6288,11 +6305,7 @@ async def _stream_chat_response(
                 tool_name = event.get("name", "")
                 if tool_name:
                     tools_called.append(tool_name)
-                sse_event = {
-                    "event": "tool_start",
-                    "name": tool_name,
-                    "input": tool_input if isinstance(tool_input, dict) else {},
-                }
+                sse_event = _tool_start_sse_event(community_id, tool_name, tool_input)
                 yield f"data: {json.dumps(sse_event)}\n\n"
 
             elif kind == "on_tool_end":
