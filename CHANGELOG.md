@@ -19,8 +19,9 @@ the version being released and start a new `[Unreleased]` section above it.
   The line is the community's new optional `referral` field (one line, 200 characters at most), or its `description`; the link is its assistant page, or its project website when it has none.
   The NWB assistant, which declines unrelated questions, now names the assistant that covers one.
 - **An assistant can ask another community's assistant (#792)**: with the new setting `ASK_COMMUNITY_ENABLED` (off by default), every assistant has a tool, `ask_community(community_id, question)`, that runs another community's assistant once and returns its answer with its sources, all citable.
-  The peer runs on the asking request's key and model, sees the question only, and cannot ask further; at most two calls per run, 45 s each, and none of its text reaches the reader directly.
-  Each peer run has its own metrics row under the calling community (`<request id>:peer:<community id>`), and the usage a reader sees includes it. See ADR 0019.
+  The peer runs on the asking request's key and model, sees the question only, and cannot ask further; at most two calls per reply, 45 s each, and none of its text reaches the reader directly.
+  A peer that is running out of steps or time is told to answer with what it has, and an answer cut off at a length limit is passed on as incomplete.
+  Each peer run has its own metrics row under the calling community (`<request id>:peer:<community id>`), which adds to its tokens and cost and not to its requests or errors, and the usage a reader sees includes it (after a handover, only the peers the analysis run asked). See ADR 0019.
 
 ### Fixed
 

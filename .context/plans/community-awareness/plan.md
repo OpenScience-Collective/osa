@@ -23,7 +23,7 @@ one generated line per community, and one tool.
 | A peer agent run plainly inside a tool leaks its model events into the caller's stream (7 events); run in an empty context it leaks none | LangGraph script with a fake model |
 | The chat stream forwards every model event it receives to the reader | `_stream_chat_response`, `src/api/routers/community.py` |
 | NEMAR's server lists 6 tools in 1.4 s and answers a search in about 1.5 s | live calls to production |
-| The widget gives up after 60 s without data | `frontend/osa-chat-widget.js`, #593 |
+| The widget gives up after 60 s without data, or 120 s while a tool runs (`requestToolMs`) | `frontend/osa-chat-widget.js`, #593 |
 
 ## What already exists to reuse
 
@@ -46,7 +46,7 @@ The section says: for a question another assistant covers better, answer the par
 One tool, `ask_community(community_id, question)`, runs the named assistant once and returns its answer and sources.
 
 - Depth 1: the peer is built without `ask_community` and without browser tools.
-- At most 2 peer calls per reply, 45 s each, below the widget's 60 s.
+- At most 2 peer calls per reply, 45 s each, for the reader's patience; the widget waits 120 s for a running tool.
 - The peer runs in an empty context, so none of its text reaches the reader directly.
 - The peer uses the caller's credential and model, and the calling community pays.
   Routing the peer as its own request would fail, because the reader's page is not among the peer's allowed origins.
@@ -73,6 +73,9 @@ Twenty fixed questions: 8 dataset questions asked outside NEMAR, 6 questions bel
 
 - A1 ships if at least 12 of the 14 outside questions name the right assistant with a working link, and at least 5 of the 6 own questions carry no referral.
 - A2 ships enabled if at least 12 of 14 call the right peer, no own question calls one, every dataset identifier in an answer exists in NEMAR, no peer text leaks into the stream, and 95% of peer calls finish within 45 s.
+  Reading of the time criterion, decided on 2026-12-23 after the first run and before the second:
+  at least 95% of the peer calls are answered within 45 s, and a call that fails for any reason counts against it.
+  By this reading the first run was 12 of 13, a miss: NEMAR, asked by HED, reached its step limit at 24.8 s.
 - If A2 misses, it stays off by configuration, A1 stays live, and the result is recorded on #167.
 
 ## Deferred

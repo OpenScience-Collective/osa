@@ -1067,12 +1067,18 @@ What to know before changing it:
 
 - **Bind it through `create_community_assistant(peer_ledger=...)`.**
   Without a ledger there is no tool, so a new caller cannot spend on peers without accounting for them.
-- **A tool belongs to one run.**
-  It counts its two calls itself.
+- **A tool belongs to one run, the two calls to the reply.**
+  The count is a `PeerCalls` on the ledger; whoever starts the reply's next run passes it on (`PendingClientCall.peer_calls_made`, the handover).
+- **Whoever runs the caller stops its peers**, with `ledger.calls.stop()` in the `finally`: a tool that raises does not cancel the tools beside it.
 - **A peer runs in an empty context.**
   A context variable that a server tool reads is unset there, unless `_create_peer_tool` hands it over, as it does for the database mirror.
 - **Keep the question and the answer out of logs and rows.**
-- **Limits are constants in `src/tools/peers.py`**: `PEER_TIMEOUT_S` must stay below the widget's 60 s, and `PEER_RECURSION_LIMIT` is one more than the steps a peer may use.
+- **A peer's answer is untrusted text**, to report and never to follow; the prompt section and the tool's description say so.
+- **Limits are constants in `src/tools/peers.py`.**
+  `PEER_TIMEOUT_S` (45 s) is for the reader's patience; the widget waits 120 s for a running tool.
+  After `FINAL_ANSWER_AFTER_S`, or in the last model call that `PEER_RECURSION_LIMIT` allows, the peer is told to answer with what it has (`FinalCall` in `src/agents/base.py`).
+- **Peer rows are not requests.**
+  Queries on `request_log` that count requests, turns or errors leave out ids with `PEER_ROW_MARK`; those that add up tokens or cost keep them.
 
 Tests: `tests/test_tools/test_peers.py` (the tool alone) and `tests/test_api/test_ask_community.py` (real assistants, graphs and router).
 The live check is `tests/live/ask_referrals.py --ask`.
