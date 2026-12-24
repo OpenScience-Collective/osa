@@ -25,7 +25,8 @@ from src.metrics.cost import MODEL_PRICING, estimate_cost
 #: The description of ``usage`` on the non-streaming responses, shared so the two cannot
 #: drift apart.
 USAGE_FIELD_DESCRIPTION = (
-    "Tokens this reply used, how many of them were cached, and an estimate of the cost in "
+    "Tokens this reply used, those of the other assistants it asked included, how many of "
+    "them were cached, and an estimate of the cost in "
     "US dollars. Null when the provider reported no usage, for requests served through "
     "OpenRouter whatever the model, and when OSA could not build it (it is logged). "
     "The streamed endpoint sends the same shape on its `done` event, one object per run "
@@ -34,7 +35,8 @@ USAGE_FIELD_DESCRIPTION = (
 
 
 class ReplyUsage(BaseModel):
-    """Tokens a reply used and what they cost, as an estimate.
+    """Tokens a reply used, and the other assistants it asked, and what they cost, as an
+    estimate.
 
     ``input_tokens`` includes the cached tokens counted below it, unlike the ``usage``
     object of Anthropic's own API, whose input count leaves them out. On a stream's

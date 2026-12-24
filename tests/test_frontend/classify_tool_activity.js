@@ -7,7 +7,8 @@
  * nothing of the page is needed, and no DOM library either, which the Python job
  * that runs this does not install.
  *
- * Input on stdin: a JSON list of {name, community, ...}. Output on stdout: the same
+ * Input on stdin: a JSON list of {name, community, ...}, with the event's
+ * `community_name` where a `tool_start` has one. Output on stdout: the same
  * list, each entry kept whole, with the `writing` and `running` classifications added.
  *
  * Run by tests/test_frontend/test_widget_activity_labels.py.
@@ -29,6 +30,6 @@ const entries = JSON.parse(readFileSync(0, 'utf8'));
 const out = entries.map((entry) => ({
   ...entry,
   writing: classify(entry.name, 'writing', entry.community),
-  running: classify(entry.name, 'running', entry.community),
+  running: classify(entry.name, 'running', entry.community, entry.community_name),
 }));
 process.stdout.write(JSON.stringify(out));

@@ -728,11 +728,23 @@ class TestACitationFreeReplyIsNotAnOverview:
 
 
 class TestBudget:
-    async def test_a_call_leaves_a_row_the_budget_sums(self, client, monkeypatch) -> None:
+    @pytest.fixture
+    def funded(self, monkeypatch) -> dict[str, str]:
+        """Headers of a request that the community's own key pays for: what a reader's own
+        key pays for is in no budget."""
+        monkeypatch.setenv("OVERVIEW_TEST_KEY", "sk-ant-the-communitys-key")
+        monkeypatch.setattr(get_settings(), "require_api_auth", False)
+        funded = _config(COMMUNITY).model_copy(
+            update={"anthropic_api_key_env_var": "OVERVIEW_TEST_KEY"}
+        )
+        registry.register_from_config(funded)
+        return {"Origin": ORIGIN}
+
+    async def test_a_call_leaves_a_row_the_budget_sums(self, client, monkeypatch, funded) -> None:
         rig(monkeypatch)
         before = daily_spend()
 
-        response = await post(client)
+        response = await post(client, headers=funded)
 
         assert response.status_code == 200
         (logged,) = rows()
@@ -744,19 +756,20 @@ class TestBudget:
         assert logged["status_code"] == 200
         assert logged["tier"] == "quick"
         assert logged["model"] == HAIKU
-        assert logged["key_source"] == "byok"
+        assert logged["key_source"] == "community"
         assert logged["input_tokens"] == INPUT_TOKENS
         assert logged["output_tokens"] == OUTPUT_TOKENS
         assert logged["total_tokens"] == INPUT_TOKENS + OUTPUT_TOKENS
         assert logged["estimated_cost"] == pytest.approx(cost)
         assert daily_spend() - before == pytest.approx(cost, abs=1e-6)
 
-    async def test_a_cache_hit_adds_no_spend(self, client, monkeypatch) -> None:
+    async def test_a_cache_hit_adds_no_spend(self, client, monkeypatch, funded) -> None:
         rig(monkeypatch)
-        await post(client)
+        await post(client, headers=funded)
         spent = daily_spend()
+        assert spent > 0
 
-        hit = await post(client)
+        hit = await post(client, headers=funded)
 
         assert hit.json()["cached"] is True
         assert daily_spend() == spent
@@ -769,13 +782,13 @@ class TestBudget:
         assert first["estimated_cost"] > 0
 
     async def test_requests_that_share_a_call_are_paid_for_once(
-        self, client, monkeypatch, arrivals
+        self, client, monkeypatch, arrivals, funded
     ) -> None:
         gate = asyncio.Event()
         model = GatedChatModel(responses=[GOOD], gate=gate)
         rig(monkeypatch, model)
 
-        pending = [asyncio.create_task(post(client)) for _ in range(4)]
+        pending = [asyncio.create_task(post(client, headers=funded)) for _ in range(4)]
         await until(lambda: model.entered == 1 and len(arrivals) == 4)
         gate.set()
         await asyncio.gather(*pending)
@@ -785,15 +798,15 @@ class TestBudget:
         assert len(rows()) == 4
 
     async def test_a_call_whose_starting_request_is_cancelled_is_still_paid_for_once(
-        self, client, monkeypatch, arrivals
+        self, client, monkeypatch, arrivals, funded
     ) -> None:
         gate = asyncio.Event()
         model = GatedChatModel(responses=[GOOD], gate=gate)
         rig(monkeypatch, model)
 
-        owner = asyncio.create_task(post(client))
+        owner = asyncio.create_task(post(client, headers=funded))
         await until(lambda: model.entered == 1)
-        joiner = asyncio.create_task(post(client))
+        joiner = asyncio.create_task(post(client, headers=funded))
         await until(lambda: len(arrivals) == 2)
         owner.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -812,7 +825,7 @@ class TestBudget:
         assert costed[0]["input_tokens"] == INPUT_TOKENS
         assert costed[0]["tier"] == "quick"
         # The overview was still cached for the next reader.
-        assert (await post(client)).json()["cached"] is True
+        assert (await post(client, headers=funded)).json()["cached"] is True
 
     async def test_a_call_with_no_answer_is_still_paid_for(self, client, monkeypatch) -> None:
         rig(monkeypatch, None, reply(f"Only [[{FOREIGN}]]."))

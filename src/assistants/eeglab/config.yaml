@@ -4,6 +4,8 @@
 id: eeglab
 name: EEGLAB
 description: EEG signal processing and analysis toolbox
+# What the other assistants' prompts say a reader can get here (one line, 200 characters at most)
+referral: "EEG analysis in MATLAB with EEGLAB: importing and cleaning data, independent component analysis (ICA), ERP and time-frequency plots, scripting, and plugins."
 status: available
 # The Haiku class (Claude Haiku 5.5 today), served by the Claude platform. It was GPT-6 Luna on
 # Amazon Bedrock (issue #559) until the move to Haiku.

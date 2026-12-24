@@ -29,6 +29,10 @@ _write_feedback_failures: int = 0
 FEEDBACK_TYPES = ("response", "general")
 FEEDBACK_SENTIMENTS = ("up", "down")
 
+#: In the ``request_id`` of a row for an assistant another one asked: ``<request id>:peer:<id>``,
+#: or ``<request id>:peer:<number>`` when the reader turned usage sharing off.
+PEER_ROW_MARK = ":peer:"
+
 METRICS_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS request_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

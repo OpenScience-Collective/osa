@@ -183,12 +183,12 @@ class DocumentFetcher:
     def _get_from_memory(self, url: str) -> str | None:
         """Get content from memory cache if valid."""
         key = self._cache_key(url)
-        if key in self._memory_cache:
-            entry = self._memory_cache[key]
+        entry = self._memory_cache.get(key)
+        if entry is not None:
             if self._is_cache_valid(entry):
                 return entry.content
-            # Expired, remove from cache
-            del self._memory_cache[key]
+            # Expired, remove from cache (another thread may have done it already)
+            self._memory_cache.pop(key, None)
         return None
 
     def _get_from_file(self, url: str) -> str | None:

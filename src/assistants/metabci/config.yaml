@@ -1,6 +1,8 @@
 id: metabci
 name: MetaBCI
 description: Python-based open-source software platform for Brain-Computer Interfaces (BCI)
+# What the other assistants' prompts say a reader can get here (one line, 200 characters at most)
+referral: "Brain-computer interfaces in Python with MetaBCI: motor imagery, P300 and SSVEP paradigms, decoding algorithms, and online experiments."
 status: available
 # default_model names a model class (haiku, sonnet or luna), not a version. OSA moves each class
 # to the newest model of its kind (MODEL_CLASSES in src/core/services/anthropic_models.py), so

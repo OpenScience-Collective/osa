@@ -13,6 +13,35 @@ the version being released and start a new `[Unreleased]` section above it.
 
 ## [Unreleased]
 
+## [0.8.24] - 2026-12-24
+
+### Added
+
+- **Every assistant knows what the others cover (#790)**: each system prompt gains an "Other OSA assistants" section, built from the registry, with one line and a link per other available community and a short rule for when to refer a reader.
+  The line is the community's new optional `referral` field (one line, 200 characters at most), or its `description`; the link is its assistant page, or its project website when it has none.
+  The NWB assistant, which declines unrelated questions, now names the assistant that covers one.
+- **An assistant can ask another community's assistant (#792)**: with the new setting `ASK_COMMUNITY_ENABLED` (off by default, on for osc.earth), every assistant has a tool, `ask_community(community_id, question)`, that runs another community's assistant once and returns its answer with its sources, all citable.
+  The peer runs on the asking request's key and model, sees the question only, and cannot ask further; at most two calls per reply, 45 s each and 60 s together, and none of its text reaches the reader directly.
+  A peer that is running out of steps or time is told to answer with what it has, and an answer cut off at a length limit is passed on as incomplete.
+  Each peer run has its own metrics row under the calling community (`<request id>:peer:<community id>`), which adds to its tokens and cost and not to its requests or errors, and the usage a reader sees includes it (after a handover, only the peers the analysis run asked). See ADR 0019.
+- **The widget says which assistant is being asked (#796)**: while `ask_community` runs, the status line reads "Asking the NEMAR assistant..." instead of "Working...".
+  The tool's `tool_start` event carries the asked community's short name in the new field `community_name`; no other event changes. The CLI says it too.
+- **No asking for a community over its budget (#795)**: once a community's spend reaches its `budget.daily_limit_usd` for the UTC day or its `budget.monthly_limit_usd` for the UTC month, its assistant has no `ask_community` and refers the reader with a link, as with the setting off.
+  Peer runs count toward the spend, which is read at most once a minute per community; a request on the caller's own key is not checked, and the tool stays when there is no budget or the spend cannot be read. The log says which limit was reached.
+- **The assistants one reply asks share 60 s**: the Cloudflare worker and the CLI end a request after 120 s, and two peers asked one after the other could take 90.
+  Two asked in parallel keep 45 s each; a later call gets what is left, and is refused with under 10 s left. The time carries across the runs of a reply, as the count of calls does.
+- **With "Share usage data" off, nothing kept with a request's id says which community was asked**: the row of an asked assistant is `<request id>:peer:1` (then `:peer:2`) instead of naming the community, and the log lines with the request's id do not name it either.
+  `PRIVACY.md` now describes the question one assistant may put to another, and the row it leaves.
+
+### Changed
+
+- **Requests on a reader's own key no longer count toward a community's budget (#798)**: rows with `key_source` `byok` are left out of the day's and the month's spend, for the budget alerts as well as for `ask_community`, since the community pays nothing for them. A row with no `key_source` counts.
+
+### Fixed
+
+- **Issues close again when their pull request merges into develop (#781)**: GitHub blocks `pull_request_target` by default in public repositories since 2026-12-02, so the workflow failed to start on every merge.
+  It now runs on the push to `develop` and looks up the merged pull request.
+
 ## [0.8.23] - 2026-12-07
 
 ### Added
