@@ -16,9 +16,11 @@ does, and reports HANDOVER when the model calls `start_analysis` instead of answ
 
 `--ask` turns `ask_community` on (`ASK_COMMUNITY_ENABLED`, for this process only) and checks
 who is asked instead of who is linked: a question with an `expect` passes when that
-assistant was asked, one without when nobody was. Under each question it prints the peers
-asked, how each run ended and the seconds it took, and every dataset identifier (`nm`, `on`,
-`ds` and digits) in the answer. Its exit status covers the parts of the A2 gate that can be
+assistant was asked, one without when nobody was. A question whose right assistant was asked
+and gave no answer still passes, and says so; the call counts against the gate's time
+criterion, which is that at least 95% of the peer calls are answered within 45 s. Under each
+question it prints the peers asked, how each run ended and the seconds it took, and every
+dataset identifier (`nm`, `on`, `ds` and digits) in the answer. Its exit status covers the parts of the A2 gate that can be
 counted; that each identifier exists in NEMAR is for a reader to check, and that nothing
 leaks into the stream is a test (`tests/test_api/test_ask_community.py`). No metrics row is
 written.
@@ -33,6 +35,7 @@ import os
 import re
 import sys
 import warnings
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -50,6 +53,7 @@ from src.assistants import discover_assistants, registry
 from src.assistants.community import referral_link
 from src.assistants.registry import AssistantInfo
 from src.core.config.community import EXECUTE_CODE_TOOL_NAME, START_ANALYSIS_TOOL_NAME
+from src.tools.peers import PEER_TIMEOUT_S
 
 PLAN_DIR = Path(__file__).resolve().parents[2] / ".context/plans/community-awareness"
 GATE_QUESTIONS = PLAN_DIR / "questions.yaml"
@@ -60,10 +64,10 @@ MIN_OUTSIDE = 12
 MIN_OWN = 5
 
 # The A2 gate, the parts --ask can count: 12 of 14 ask the right assistant, no own question
-# asks one, and 95% of the calls finish in time.
+# asks one, and 95% of the calls are answered in time, a failed call counting against it.
 MIN_ASKED = 12
-MIN_FINISHED = 0.95
-TIMED_OUT = 504
+MIN_ANSWERED = 0.95
+ENDINGS = {200: "answered", 502: "gave no answer", 504: "timed out"}
 
 DATASET_ID = re.compile(r"\b(?:nm|on|ds)\d{3,}\b", re.IGNORECASE)
 
@@ -127,6 +131,11 @@ def named_without_link(answer: str, asked: str) -> list[str]:
     return lines
 
 
+def _answered(spend: PeerSpend) -> bool:
+    """Whether the call was answered in time."""
+    return spend.status_code == 200 and (spend.seconds or 0) <= PEER_TIMEOUT_S
+
+
 async def ask(question: dict, tier: str | None, *, peers: PeerLedger | None = None) -> Outcome:
     asked, expect = question["ask"], question["expect"]
     # Building fetches the preloaded documents and lists MCP tools, both blocking.
@@ -142,23 +151,31 @@ async def ask(question: dict, tier: str | None, *, peers: PeerLedger | None = No
     result = await built.assistant.ainvoke(question["q"])
     pending = result.get("pending_client_call")
     if pending and pending.get("tool") == START_ANALYSIS_TOOL_NAME:
-        return Outcome("HANDOVER (called start_analysis)")
+        return Outcome(
+            "HANDOVER (called start_analysis)", peers=peers.spends if peers is not None else []
+        )
     answer, _citations = _build_answer_with_citations(result["messages"][-1].content)
     if not answer.strip():
         return Outcome("ERROR empty answer", peers=peers.spends if peers else [])
     if peers is not None:
         found = [spend.peer_id for spend in peers.spends]
         passed = expect in found if expect else not found
-        return Outcome("PASS" if passed else "MISS", answer, found, peers=peers.spends)
+        status = "PASS" if passed else "MISS"
+        if passed and expect and not any(_answered(s) for s in peers.spends if s.peer_id == expect):
+            status = "PASS (asked, peer failed)"
+        return Outcome(status, answer, found, peers=peers.spends)
     found = referred_to(answer, asked)
     passed = expect in found if expect else not found
     review = [] if expect else named_without_link(answer, asked)
     return Outcome("PASS" if passed else "MISS", answer, found, review)
 
 
+def _ending(spend: PeerSpend) -> str:
+    return ENDINGS.get(spend.status_code or 0, f"failed ({spend.status_code})")
+
+
 def _describe(spend: PeerSpend) -> str:
-    ending = {200: "answered", TIMED_OUT: "timed out"}.get(spend.status_code or 0)
-    ending = ending or f"failed ({spend.status_code})"
+    ending = _ending(spend)
     return f"{spend.peer_id} {ending} in {spend.seconds or 0:.1f} s"
 
 
@@ -205,17 +222,22 @@ def report(
     questions: list[dict], outcomes: list[Outcome], is_gate: bool, *, asking: bool = False
 ) -> int:
     """Print the counts and return the exit status."""
-    outside = [o.status for q, o in zip(questions, outcomes, strict=True) if q["expect"]]
-    own = [o.status for q, o in zip(questions, outcomes, strict=True) if not q["expect"]]
+    # "PASS (asked, peer failed)" is a pass: the right assistant was asked.
+    statuses = [o.status.split(" (")[0] for o in outcomes]
+    outside = [s for q, s in zip(questions, statuses, strict=True) if q["expect"]]
+    own = [s for q, s in zip(questions, statuses, strict=True) if not q["expect"]]
     done = "that asked the expected assistant" if asking else "with the expected link"
     print(f"Outside questions {done}: {outside.count('PASS')} of {len(outside)}")
     undone = "that asked nobody" if asking else "without a referral"
     print(f"Own questions {undone}: {own.count('PASS')} of {len(own)}")
     calls = [spend for outcome in outcomes for spend in outcome.peers]
-    finished = sum(spend.status_code != TIMED_OUT for spend in calls)
+    answered = sum(_answered(spend) for spend in calls)
     if asking:
         slowest = max((spend.seconds or 0 for spend in calls), default=0)
-        print(f"Peer calls that ended in time: {finished} of {len(calls)}, slowest {slowest:.1f} s")
+        failures = Counter(_ending(spend) for spend in calls if not _answered(spend))
+        listed = "".join(f"; {ending}: {count}" for ending, count in failures.items())
+        print(f"Peer calls that answered: {answered} of {len(calls)}{listed}")
+        print(f"Slowest peer call: {slowest:.1f} s")
     errored = sum(o.status.startswith("ERROR") for o in outcomes)
     if errored:
         print(f"{errored} errored, gate not decided")
@@ -227,7 +249,7 @@ def report(
         passed = (
             outside.count("PASS") >= MIN_ASKED
             and own.count("PASS") == len(own)
-            and finished >= MIN_FINISHED * len(calls)
+            and answered >= MIN_ANSWERED * len(calls)
         )
         print(f"Counted parts of the gate {'passed' if passed else 'missed'}")
         print("Still to check: that every identifier above exists in NEMAR")
