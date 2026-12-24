@@ -1,0 +1,4 @@
+# Two questions outside the decision gate, for a routed quick turn:
+# tests/live/ask_referrals.py --tier quick --questions .context/plans/community-awareness/extra-questions.yaml
+- {id: t1, ask: nemar, expect: fieldtrip, q: "How do I run a cluster-based permutation test in FieldTrip?"}
+- {id: t2, ask: nemar, expect: eeglab, q: "How do I plot an ERP image in EEGLAB?"}
