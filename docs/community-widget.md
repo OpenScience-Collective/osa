@@ -625,7 +625,7 @@ a readable label for a server tool from the moment its call is written ("Searchi
 and "Analyzing results..." while the model reads a tool's or a run's result, including while the result is on its way back on `/chat/resume`.
 A tool whose name the widget cannot read is "Working...", and a plan being written is "Proposing plan...".
 While the assistant asks another community's assistant (`ask_community`), the label is "Asking another assistant..." as the call is written and "Asking the NEMAR assistant..." once it runs (issue #796);
-of two asked at once it names the one that started last, and the question sent is never shown.
+of two asked at once it names the one that started last, and that name stays until both have answered; the question sent is never shown.
 Before the reply has any text the status is the loading bubble's label; once it has text, a later activity is a line under that text, with the accent-colored dot and 12.5 px text of board A3 (the run card's retry line is drawn the same way).
 It clears when the next text streams, when the reply ends, on an error, and once a run is stopped and the reply is over; no event is left to outlive the stream.
 The label is announced once through the status announcer, and the elapsed time (after 5 seconds) never is.
@@ -636,6 +636,7 @@ a widget that predates it labels from `tool_start` and `tool_end`, and a server 
 The `tool_start` event, `{"event": "tool_start", "name": "...", "input": {...}}`, follows when a server tool begins to run.
 For `ask_community` alone it also has `community_name`, the asked community's short name ("NEMAR"), which the label shows as text, cut at 32 characters;
 the field is missing when the id is not one the assistant may ask, and the label then stays "Asking another assistant...".
+A call that the tool refuses for another reason (a third call in one reply, or a question that is empty or too long) still carries the name, so the label can briefly name an assistant that is not asked.
 `tests/test_api/test_tool_call_streaming.py` drives the real streaming functions with chunked calls, and `frontend/test-widget-activity-status.js` and `frontend/browser-harness/activity-status-check.mjs` hold the widget side.
 
 ### Taking a chat's code out: the notebook card and Download code
