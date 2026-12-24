@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 import httpx
 import typer
 from rich.markdown import Markdown
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
@@ -252,6 +253,18 @@ def _report_hint(event: dict) -> str | None:
     return f"When reporting this, quote {' and '.join(ids)}." if ids else None
 
 
+def _tool_status(event: dict[str, Any]) -> str:
+    """What the spinner says for a `tool_start` event: the tool, or, when it is another
+    community's assistant that is being asked, that assistant."""
+    if name := event.get("community_name"):
+        # One community's name already ends in Assistant.
+        label = name if name.lower().endswith("assistant") else f"{name} assistant"
+        text = f"Asking the {label}"
+    else:
+        text = f"Using tool: {(event.get('name') or '').replace('_', ' ').title()}"
+    return f"[dim]{escape(text)}[/dim]"
+
+
 def _ask_streaming(client: OSAClient, assistant: str, question: str) -> None:
     """Handle streaming ask response, preferring the final canonical content.
 
@@ -271,8 +284,7 @@ def _ask_streaming(client: OSAClient, assistant: str, question: str) -> None:
                     full_content = final_content
                 usage = data.get("usage")
             elif event_type == "tool_start":
-                tool_name = data.get("name", "").replace("_", " ").title()
-                status.update(f"[dim]Using tool: {tool_name}[/dim]")
+                status.update(_tool_status(data))
             elif event_type == "warning":
                 warnings.append(data.get("message") or "Unknown warning")
             elif event_type == "error":
@@ -423,8 +435,7 @@ def _chat_turn_streaming(
             elif event_type == "session":
                 new_session_id = data.get("session_id", session_id)
             elif event_type == "tool_start":
-                tool_name = data.get("name", "").replace("_", " ").title()
-                status.update(f"[dim]Using tool: {tool_name}[/dim]")
+                status.update(_tool_status(data))
             elif event_type == "done":
                 new_session_id = data.get("session_id", new_session_id)
                 final_content = data.get("content")

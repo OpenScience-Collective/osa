@@ -16,6 +16,7 @@ import pytest
 import respx
 import typer
 from click import unstyle
+from rich.text import Text
 from typer.testing import CliRunner
 
 from src.cli.client import OSAClient
@@ -423,6 +424,54 @@ class TestStreamingCitationContent:
         assert route.called
         assert session_id == "session-2"
         markdown.assert_called_once_with("runica.m.[1]")
+
+
+class TestTheSpinnerSaysWhatIsRunning:
+    """A `tool_start` event names the tool, or the assistant that `ask_community` asks."""
+
+    @pytest.mark.parametrize("command", ["ask", "chat"])
+    @pytest.mark.parametrize(
+        ("event", "said"),
+        [
+            (
+                {"name": "ask_community", "community_name": "NEMAR"},
+                "Asking the NEMAR assistant",
+            ),
+            (
+                {"name": "ask_community", "community_name": "NWB Assistant"},
+                "Asking the NWB Assistant",
+            ),
+            ({"name": "ask_community"}, "Using tool: Ask Community"),
+            ({"name": "retrieve_hed_docs"}, "Using tool: Retrieve Hed Docs"),
+        ],
+    )
+    def test_it_names_the_tool_or_the_assistant(self, capsys, command, event, said) -> None:
+        said_by_status: list[str] = []
+
+        class Status:
+            def update(self, text: str) -> None:
+                said_by_status.append(Text.from_markup(text).plain)
+
+        started = json.dumps({"event": "tool_start", "input": {}, **event})
+        with (
+            respx.mock,
+            patch("src.cli.main.output.streaming_status", return_value=nullcontext(Status())),
+        ):
+            respx.post(f"https://test.example/hed/{command}").mock(
+                return_value=httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    text=f'data: {started}\n\ndata: {{"event":"done","content":"Yes."}}\n\n',
+                )
+            )
+            client = OSAClient("https://test.example", user_id="test-user")
+            if command == "ask":
+                _ask_streaming(client, "hed", "How?")
+            else:
+                _chat_turn_streaming(client, "hed", "How?", None)
+
+        assert said_by_status == [said]
+        assert "Yes." in capsys.readouterr().out
 
 
 class TestAWarningReachesTheReader:
