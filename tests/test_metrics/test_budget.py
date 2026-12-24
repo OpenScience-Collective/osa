@@ -592,16 +592,23 @@ class TestDailySpendGate:
     async def test_a_reader_who_leaves_does_not_stop_the_read_for_others(
         self, gate, opened_on, monkeypatch
     ):
+        """Their read is still waiting for a thread, which is when it could be cancelled."""
         monkeypatch.setattr(budget_module, "SPEND_WAIT_SECONDS", 30)
         _spend(6.0)
         config = _make_config(daily=5.0)
         with _locked_database():
-            leaves, stays = (asyncio.create_task(gate.is_spent("hed", config)) for _ in range(2))
-            while not opened_on:
+            others = [
+                asyncio.create_task(gate.is_spent(f"community-{i}", config))
+                for i in range(budget_module.SPEND_READERS)
+            ]
+            while len(opened_on) < len(others):
                 await asyncio.sleep(0.01)
+            leaves, stays = (asyncio.create_task(gate.is_spent("hed", config)) for _ in range(2))
+            await asyncio.sleep(0.05)
             leaves.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await leaves
             assert not stays.done()
         assert await stays is True
-        assert len(opened_on) == 1
+        assert await asyncio.gather(*others) == [False] * len(others)
+        assert len(opened_on) == len(others) + 1
