@@ -125,6 +125,10 @@ description: A research tool for neuroscience
 referral: "Analysis of neuroscience recordings with My Tool: importing data, statistics, and scripting."
 status: available
 
+links:
+  homepage: https://my-tool.org
+  demo: https://demo.osc.earth/my-tool  # the assistant's page, which the other assistants link to
+
 # By default, every community runs on the platform's shared Amazon Bedrock key.
 # Optional: only set these if the community funds its own usage instead.
 # Set the named environment variable on your backend server.
@@ -135,6 +139,8 @@ system_prompt: |
   You are a technical assistant for {name}.
   {preloaded_docs_section}
   {available_docs_section}
+  {page_context_section}
+  {additional_instructions}
 
 documentation:
   - title: Getting Started

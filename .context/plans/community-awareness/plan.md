@@ -1,6 +1,6 @@
 # Plan: assistants that know about each other (epic #167)
 
-Status: draft for owner approval, 2026-12-23.
+Status: approved 2026-12-23.
 
 ## Context
 
@@ -19,6 +19,7 @@ one generated line per community, and one tool.
 | --- | --- |
 | All ten configs carry `{additional_instructions}`, so one generated section reaches every prompt | counted in each `config.yaml` |
 | Ten names and descriptions total 1,044 characters, roughly 260 tokens | registry printout |
+| The section A1 adds measures 2,438 to 2,494 characters | measured on all ten prompts |
 | A peer agent run plainly inside a tool leaks its model events into the caller's stream (7 events); run in an empty context it leaks none | LangGraph script with a fake model |
 | The chat stream forwards every model event it receives to the reader | `_stream_chat_response`, `src/api/routers/community.py` |
 | NEMAR's server lists 6 tools in 1.4 s and answers a search in about 1.5 s | live calls to production |
@@ -28,7 +29,7 @@ one generated line per community, and one tool.
 
 - `registry.list_available()` and `registry.create_assistant()` (`src/assistants/registry.py`).
 - `_build_system_prompt` and its `combined_additional_instructions` (`src/assistants/community.py`).
-- `LinksConfig.demo` and `homepage` for the link to give a reader; NWB and OpenNeuroPET have no `demo`.
+- `LinksConfig.demo` and `homepage` for the link to give a reader; all ten have a `demo` since A1 added NWB's and OpenNeuroPET's.
 - `build_search_result` (`src/tools/citations.py`) and `_build_answer_with_citations`, so a peer's sources stay citable.
 - `_log_streaming_metrics(request_id_suffix=...)`, which already logs a second row for a handover (`:quick`).
 - `classifyToolActivity` in the widget for the status line.
