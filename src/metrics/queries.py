@@ -10,7 +10,14 @@ import sqlite3
 from datetime import UTC, datetime
 from typing import Any
 
+from src.metrics.db import PEER_ROW_MARK
+
 logger = logging.getLogger(__name__)
+
+# A row for an assistant that another one asked (``ask_community``) is part of answering a
+# request that has a row of its own. Its tokens and cost count; it is no request, turn or
+# error of its own, and its duration is inside the request's.
+_IS_REQUEST = f"instr(request_id, '{PEER_ROW_MARK}') = 0"
 
 # SQLite strftime patterns for time-bucketed queries
 _PERIOD_FORMAT_MAP = {
@@ -74,15 +81,15 @@ def get_community_summary(community_id: str, conn: sqlite3.Connection) -> dict[s
         top_models, top_tools.
     """
     row = conn.execute(
-        """
+        f"""
         SELECT
-            COUNT(*) as total_requests,
+            COUNT(CASE WHEN {_IS_REQUEST} THEN 1 END) as total_requests,
             COALESCE(SUM(input_tokens), 0) as total_input_tokens,
             COALESCE(SUM(output_tokens), 0) as total_output_tokens,
             COALESCE(SUM(total_tokens), 0) as total_tokens,
-            COALESCE(AVG(duration_ms), 0) as avg_duration_ms,
+            COALESCE(AVG(CASE WHEN {_IS_REQUEST} THEN duration_ms END), 0) as avg_duration_ms,
             COALESCE(SUM(estimated_cost), 0) as total_estimated_cost,
-            COUNT(CASE WHEN status_code >= 400 THEN 1 END) as error_count
+            COUNT(CASE WHEN {_IS_REQUEST} AND status_code >= 400 THEN 1 END) as error_count
         FROM request_log
         WHERE community_id = ?
         """,
@@ -94,10 +101,10 @@ def get_community_summary(community_id: str, conn: sqlite3.Connection) -> dict[s
 
     # Top models
     model_rows = conn.execute(
-        """
+        f"""
         SELECT model, COUNT(*) as count
         FROM request_log
-        WHERE community_id = ? AND model IS NOT NULL
+        WHERE community_id = ? AND model IS NOT NULL AND {_IS_REQUEST}
         GROUP BY model
         ORDER BY count DESC
         LIMIT 5
@@ -141,11 +148,11 @@ def get_usage_stats(
         f"""
         SELECT
             strftime('{fmt}', timestamp) as bucket,
-            COUNT(*) as requests,
+            COUNT(CASE WHEN {_IS_REQUEST} THEN 1 END) as requests,
             COALESCE(SUM(total_tokens), 0) as tokens,
-            COALESCE(AVG(duration_ms), 0) as avg_duration_ms,
+            COALESCE(AVG(CASE WHEN {_IS_REQUEST} THEN duration_ms END), 0) as avg_duration_ms,
             COALESCE(SUM(estimated_cost), 0) as estimated_cost,
-            COUNT(CASE WHEN status_code >= 400 THEN 1 END) as errors
+            COUNT(CASE WHEN {_IS_REQUEST} AND status_code >= 400 THEN 1 END) as errors
         FROM request_log
         WHERE community_id = ?
         GROUP BY bucket
@@ -182,13 +189,13 @@ def get_overview(conn: sqlite3.Connection) -> dict[str, Any]:
     """
     # Global totals
     totals = conn.execute(
-        """
+        f"""
         SELECT
-            COUNT(*) as total_requests,
+            COUNT(CASE WHEN {_IS_REQUEST} THEN 1 END) as total_requests,
             COALESCE(SUM(total_tokens), 0) as total_tokens,
-            COALESCE(AVG(duration_ms), 0) as avg_duration_ms,
+            COALESCE(AVG(CASE WHEN {_IS_REQUEST} THEN duration_ms END), 0) as avg_duration_ms,
             COALESCE(SUM(estimated_cost), 0) as total_estimated_cost,
-            COUNT(CASE WHEN status_code >= 400 THEN 1 END) as total_errors
+            COUNT(CASE WHEN {_IS_REQUEST} AND status_code >= 400 THEN 1 END) as total_errors
         FROM request_log
         """
     ).fetchone()
@@ -197,12 +204,12 @@ def get_overview(conn: sqlite3.Connection) -> dict[str, Any]:
 
     # Per-community breakdown
     community_rows = conn.execute(
-        """
+        f"""
         SELECT
             community_id,
-            COUNT(*) as requests,
+            COUNT(CASE WHEN {_IS_REQUEST} THEN 1 END) as requests,
             COALESCE(SUM(total_tokens), 0) as tokens,
-            COALESCE(AVG(duration_ms), 0) as avg_duration_ms,
+            COALESCE(AVG(CASE WHEN {_IS_REQUEST} THEN duration_ms END), 0) as avg_duration_ms,
             COALESCE(SUM(estimated_cost), 0) as estimated_cost
         FROM request_log
         WHERE community_id IS NOT NULL
@@ -253,7 +260,7 @@ def get_token_breakdown(
         f"""
         SELECT
             model,
-            COUNT(*) as requests,
+            COUNT(CASE WHEN {_IS_REQUEST} THEN 1 END) as requests,
             COALESCE(SUM(input_tokens), 0) as input_tokens,
             COALESCE(SUM(output_tokens), 0) as output_tokens,
             COALESCE(SUM(total_tokens), 0) as total_tokens,
@@ -271,7 +278,7 @@ def get_token_breakdown(
         f"""
         SELECT
             key_source,
-            COUNT(*) as requests,
+            COUNT(CASE WHEN {_IS_REQUEST} THEN 1 END) as requests,
             COALESCE(SUM(total_tokens), 0) as total_tokens,
             COALESCE(SUM(estimated_cost), 0) as estimated_cost
         FROM request_log
@@ -333,25 +340,25 @@ def get_public_overview(
     """
     # Only count community-scoped requests, not infrastructure endpoints
     totals = conn.execute(
-        """
+        f"""
         SELECT
             COUNT(*) as total_requests,
             COUNT(CASE WHEN status_code >= 400 THEN 1 END) as total_errors
         FROM request_log
-        WHERE community_id IS NOT NULL
+        WHERE community_id IS NOT NULL AND {_IS_REQUEST}
         """
     ).fetchone()
 
     total_req = totals["total_requests"]
 
     community_rows = conn.execute(
-        """
+        f"""
         SELECT
             community_id,
             COUNT(*) as requests,
             COUNT(CASE WHEN status_code >= 400 THEN 1 END) as errors
         FROM request_log
-        WHERE community_id IS NOT NULL
+        WHERE community_id IS NOT NULL AND {_IS_REQUEST}
         GROUP BY community_id
         ORDER BY requests DESC
         """
@@ -404,12 +411,12 @@ def get_public_community_summary(community_id: str, conn: sqlite3.Connection) ->
         Dict with community_id, total_requests, error_rate, top_tools.
     """
     row = conn.execute(
-        """
+        f"""
         SELECT
             COUNT(*) as total_requests,
             COUNT(CASE WHEN status_code >= 400 THEN 1 END) as error_count
         FROM request_log
-        WHERE community_id = ?
+        WHERE community_id = ? AND {_IS_REQUEST}
         """,
         (community_id,),
     ).fetchone()
@@ -452,7 +459,7 @@ def get_public_usage_stats(
             COUNT(*) as requests,
             COUNT(CASE WHEN status_code >= 400 THEN 1 END) as errors
         FROM request_log
-        WHERE community_id = ?
+        WHERE community_id = ? AND {_IS_REQUEST}
         GROUP BY bucket
         ORDER BY bucket
         """,
@@ -508,7 +515,7 @@ def get_quality_metrics(
             COUNT(CASE WHEN error_message IS NOT NULL THEN 1 END) as agent_errors,
             COUNT(CASE WHEN langfuse_trace_id IS NOT NULL THEN 1 END) as traced_requests
         FROM request_log
-        WHERE community_id = ?
+        WHERE community_id = ? AND {_IS_REQUEST}
         GROUP BY bucket
         ORDER BY bucket
         """,
@@ -562,7 +569,7 @@ def get_quality_summary(community_id: str, conn: sqlite3.Connection) -> dict[str
         agent_errors, p50/p95 latency, traced percentage.
     """
     row = conn.execute(
-        """
+        f"""
         SELECT
             COUNT(*) as total_requests,
             COUNT(CASE WHEN status_code >= 400 THEN 1 END) as error_count,
@@ -570,7 +577,7 @@ def get_quality_summary(community_id: str, conn: sqlite3.Connection) -> dict[str
             COUNT(CASE WHEN error_message IS NOT NULL THEN 1 END) as agent_errors,
             COUNT(CASE WHEN langfuse_trace_id IS NOT NULL THEN 1 END) as traced
         FROM request_log
-        WHERE community_id = ?
+        WHERE community_id = ? AND {_IS_REQUEST}
         """,
         (community_id,),
     ).fetchone()
@@ -750,7 +757,7 @@ def _fetch_latency_percentiles(
         f"""
         SELECT duration_ms
         FROM request_log
-        WHERE community_id = ? AND duration_ms IS NOT NULL {extra_where}
+        WHERE community_id = ? AND duration_ms IS NOT NULL AND {_IS_REQUEST} {extra_where}
         ORDER BY duration_ms
         """,
         (community_id, *extra_params),
@@ -777,7 +784,8 @@ def _failed(row: sqlite3.Row) -> bool:
 
 
 def _add_to_bucket(bucket: dict[str, Any], row: sqlite3.Row) -> None:
-    bucket["errors" if _failed(row) else "turns"] += 1
+    if PEER_ROW_MARK not in row["request_id"]:
+        bucket["errors" if _failed(row) else "turns"] += 1
     bucket["input_tokens"] += row["input_tokens"] or 0
     bucket["output_tokens"] += row["output_tokens"] or 0
     bucket["cost"] += row["estimated_cost"] or 0.0
@@ -798,6 +806,9 @@ def get_conversation_costs(
     of 400 or more, or an error message) is not a turn: it is counted under ``errors``
     instead, so retries after a failure do not inflate the turns or the quick/analysis
     ratio. Any tokens and cost it did log are still added, since they were spent.
+
+    An assistant that another one asked has a row of its own (``PEER_ROW_MARK``). It is part of
+    a turn, so it adds its tokens and cost to the side it ran on, and no turn or error.
 
     The metrics middleware's stub rows (no model, no tokens) are ignored. Rows written
     before ``conversation_id`` existed, and ``/ask`` rows, which belong to no conversation,
@@ -832,7 +843,7 @@ def get_conversation_costs(
     error_column = "error_message" if "error_message" in present else "NULL AS error_message"
     rows = conn.execute(
         f"""
-        SELECT timestamp, model, {tier_column}, {conversation_column},
+        SELECT request_id, timestamp, model, {tier_column}, {conversation_column},
                {status_column}, {error_column},
                input_tokens, output_tokens, estimated_cost
         FROM request_log
