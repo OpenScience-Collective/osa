@@ -596,6 +596,33 @@ console.log('\na label is written once per change: a tool_call\'s label is not w
       ],
       writes: ['Writing code...', 'Searching datasets...', 'Running code...', 'Analyzing results...'],
     },
+    'another assistant asked: named once the call starts': {
+      events: [
+        { event: 'tool_call', name: 'ask_community' },
+        { event: 'tool_start', name: 'ask_community', input: { community_id: 'nemar' }, community_name: 'NEMAR' },
+        { event: 'tool_end', name: 'ask_community', output: '' },
+      ],
+      writes: ['Asking another assistant...', 'Asking the NEMAR assistant...', 'Analyzing results...'],
+    },
+    'another assistant asked, with no name in the event: said once': {
+      events: [
+        { event: 'tool_call', name: 'ask_community' },
+        { event: 'tool_start', name: 'ask_community', input: { community_id: 'nemar' } },
+        { event: 'tool_end', name: 'ask_community', output: '' },
+      ],
+      writes: ['Asking another assistant...', 'Analyzing results...'],
+    },
+    'two assistants asked at once: the one that started last is named, until both have answered': {
+      events: [
+        { event: 'tool_call', name: 'ask_community' },
+        { event: 'tool_call', name: 'ask_community' },
+        { event: 'tool_start', name: 'ask_community', input: {}, community_name: 'NEMAR' },
+        { event: 'tool_start', name: 'ask_community', input: {}, community_name: 'HED' },
+        { event: 'tool_end', name: 'ask_community', output: '' },
+        { event: 'tool_end', name: 'ask_community', output: '' },
+      ],
+      writes: ['Asking another assistant...', 'Asking the NEMAR assistant...', 'Asking the HED assistant...', 'Analyzing results...'],
+    },
     'an old server, with no tool_call: each tool_start labels': {
       events: [
         { event: 'tool_start', name: 'nemar_search_datasets', input: {} },
@@ -656,6 +683,45 @@ console.log('\na label is written once per change: a tool_call\'s label is not w
     stream.close();
     await waitUntil(() => settled(loaded), `${name}: the send settles`);
   }
+}
+
+console.log('\nanother assistant asked: its name is text, and the question to it stays off the page');
+{
+  const loaded = loadWidget();
+  const { container } = loaded;
+  await loaded.ready();
+  const stream = loaded.queue();
+  send(loaded);
+  await waitUntil(() => view(container).loading !== null, 'the loading bubble');
+  const name = '<img src=x onerror=1>&amp;';
+  const asking = `Asking the ${name} assistant...`;
+  const ask = async () => {
+    stream.send({ event: 'tool_call', name: 'ask_community' });
+    stream.send({
+      event: 'tool_start', name: 'ask_community', community_name: name,
+      input: { community_id: 'nemar', question: 'SECRET-QUESTION-TEXT' },
+    });
+    await handled(loaded, stream);
+  };
+  const markup = () => [
+    container.querySelectorAll('.osa-chat-messages img[src="x"], .osa-status-announcer *').length,
+    container.textContent.includes('SECRET-QUESTION-TEXT'),
+  ];
+  await ask();
+  assertEqual(view(container).loading, asking, 'in the loading bubble the name is shown as it is written');
+  assertEqual(container.querySelector('.osa-status-announcer').textContent, asking, 'and announced once, like any activity');
+  assertEqual(markup(), [0, false], 'with no element made of it, and no question');
+  stream.send({ event: 'tool_end', name: 'ask_community', output: '' });
+  stream.send({ event: 'content', content: ANSWER });
+  await waitUntil(() => lastReplyText(container).includes(ANSWER), 'the text on screen');
+  await ask();
+  assertEqual(view(container).line, asking, 'the same on the line under a reply\'s text');
+  assertEqual(markup(), [0, false], 'with no element made of it, and no question');
+  stream.send({ event: 'tool_end', name: 'ask_community', output: '' });
+  stream.send({ event: 'done', content: ANSWER, citations: [] });
+  stream.close();
+  await waitUntil(() => settled(loaded), 'the send settles');
+  assertNothingLeft(loaded, 'after another assistant was asked');
 }
 
 console.log('\ntool names that are Object.prototype\'s own are counted and labeled like any other');

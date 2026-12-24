@@ -15121,15 +15121,28 @@
     url: 'URL',
   };
   const ACTIVITY_MAX_OBJECT_CHARS = 40;
+  const ACTIVITY_MAX_NAME_CHARS = 32;
   const ACTIVITY_ANALYZING = 'Analyzing results...';
+
+  // The label while another community's assistant is asked: by its name when the event
+  // gave one. The name is plain text here; what draws the label escapes it.
+  function askingLabel(communityName) {
+    const words = typeof communityName === 'string' ? communityName.trim().replace(/\s+/g, ' ') : '';
+    const name = [...words].slice(0, ACTIVITY_MAX_NAME_CHARS).join('').trim();
+    if (!name) return 'Asking another assistant...';
+    // One community's name already ends in Assistant.
+    return /assistant$/i.test(name) ? `Asking the ${name}...` : `Asking the ${name} assistant...`;
+  }
 
   // What a tool call is doing, read from the tool's name alone, never its arguments
   // (which can be long, or private): {kind, label}, kind being 'search', 'code',
-  // 'render', 'work' or 'other'. `phase` is 'writing' while the model writes the call
+  // 'render', 'work', 'ask' or 'other'. `communityName` is the `community_name` of an
+  // ask_community call's tool_start, and nothing else reads it. `phase` is 'writing' while the model writes the call
   // and 'running' once it runs; only code reads differently in the two. The widget's
   // own community id is left out, since in its widget every tool is about it:
   // retrieve_nwb_docs reads "Looking up documentation...".
-  function classifyToolActivity(name, phase, communityId) {
+  function classifyToolActivity(name, phase, communityId, communityName) {
+    if (name === 'ask_community') return { kind: 'ask', label: askingLabel(communityName) };
     const has = (table, key) => Object.prototype.hasOwnProperty.call(table, key);
     const words = typeof name === 'string'
       ? name.slice(0, 200).replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)
@@ -16484,6 +16497,7 @@
   //   data: {"event": "tool_call", "name": "tool_name"}  (the model began writing a
   //          call; before its tool_start, or its tool_request. Name only.)
   //   data: {"event": "tool_start", "name": "tool_name", "input": {...}}
+  //          (ask_community's also has "community_name": "NEMAR", unless its id is unknown)
   //   data: {"event": "tool_end", "name": "tool_name", "output": "result"}
   //   data: {"event": "citation", "marker": 1, "source": "...", "title": "...", "cited_text": "..."}
   //   data: {"event": "warning", "message": "...", "code": "cut_off"}  (optional, before
@@ -16645,9 +16659,10 @@
             toolsRunning += 1;
             const calls = announced.get(event.name) || 0;
             if (calls > 0) announced.set(event.name, calls - 1);
-            const running = classifyToolActivity(event.name, 'running', CONFIG.communityId);
+            const running = classifyToolActivity(event.name, 'running', CONFIG.communityId, event.community_name);
             // A call that was announced while the label is still its batch's is not
-            // labeled again as it starts, unless running reads differently (code):
+            // labeled again as it starts, unless running reads differently (code, and
+            // ask_community, which only now names the assistant it asks):
             // parallel calls would otherwise flip the label back through each of them,
             // and a screen reader would hear every flip. An old server sends no
             // tool_call, so there each tool_start labels as before.
