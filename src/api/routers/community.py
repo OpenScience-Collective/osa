@@ -6,6 +6,7 @@ Each community gets endpoints like /{community_id}/ask, /{community_id}/chat, et
 
 import asyncio
 import contextlib
+import contextvars
 import hashlib
 import json
 import logging
@@ -16,7 +17,8 @@ import sys
 import time
 import uuid
 from collections.abc import AsyncGenerator, Iterator, Sequence
-from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal, NamedTuple, Self
@@ -31,6 +33,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from src.agents.base import (
     CLIENT_TOOLS_NODE,
     DEFAULT_MAX_CONVERSATION_TOKENS,
+    FinalCall,
+    FinalCallIgnored,
     count_conversation_tokens,
 )
 from src.agents.content import (
@@ -143,9 +147,11 @@ from src.core.services.litellm_llm import create_openrouter_llm, to_openrouter_m
 from src.core.services.model_errors import classify_model_error, exception_text
 from src.core.services.stream_retry import RetryState, astream_events_with_retry
 from src.knowledge.db import active_mirror_context, get_active_mirror
+from src.knowledge.mirror import get_mirror
 from src.knowledge.search import FAQResult, get_citation_stats, list_faq_entries
 from src.metrics.cost import COST_BLOCK_THRESHOLD, COST_WARN_THRESHOLD, MODEL_PRICING, estimate_cost
 from src.metrics.db import (
+    PEER_ROW_MARK,
     RequestLogEntry,
     TokenUsage,
     extract_token_usage,
@@ -166,10 +172,13 @@ from src.metrics.queries import (
 from src.metrics.reply_usage import USAGE_FIELD_DESCRIPTION, ReplyUsage, reply_usage
 from src.tools.client_tools import client_tools_disabled
 from src.tools.peers import (
+    FINAL_ANSWER_INSTRUCTION,
+    PEER_FINAL_MODEL_CALL,
     PEER_RECURSION_LIMIT,
     Peer,
     PeerAnswer,
     PeerAsk,
+    PeerCalls,
     PeerSource,
     create_ask_community_tool,
 )
@@ -2544,11 +2553,13 @@ class PeerLedger:
     """The peers one run of a reply asked: what they spent, and one metrics row for each.
 
     A handler makes one per run, passes it to ``create_community_assistant`` (which binds
-    ``ask_community`` only for a caller that has one, so no peer runs unaccounted for), and
-    adds it to the usage it tells the reader.
+    ``ask_community`` only for a caller that has one, so no peer runs unaccounted for),
+    adds it to the usage it tells the reader, and calls ``calls.stop()`` in its ``finally``,
+    so that no peer outlives the run. ``calls`` is the reply's, shared by its runs.
 
     A peer's row is ``<request id>:peer:<peer id>`` (then ``:2`` for the second time the
-    request asks the same one), under the calling community, which pays. Writing it never
+    request asks the same one), under the calling community, which pays. The queries that count
+    requests leave these rows out (``PEER_ROW_MARK``) and those that add up cost do not. Writing it never
     touches ``request.state.metrics_logged``: the request still owes its own row, which the
     metrics middleware writes when the request is not streamed.
     """
@@ -2559,6 +2570,7 @@ class PeerLedger:
     stream: bool
     tier: Tier | None = None
     conversation_id: str | None = None
+    calls: PeerCalls = field(default_factory=PeerCalls)
     spends: list[PeerSpend] = field(default_factory=list)
     _request_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     _times_asked: dict[str, int] = field(default_factory=dict)
@@ -2584,7 +2596,7 @@ class PeerLedger:
         spend = PeerSpend(
             peer_id=peer_id,
             route=route,
-            row_suffix=f":peer:{peer_id}" + (f":{times}" if times > 1 else ""),
+            row_suffix=f"{PEER_ROW_MARK}{peer_id}" + (f":{times}" if times > 1 else ""),
         )
         self.spends.append(spend)
         return spend
@@ -2658,7 +2670,8 @@ class PeerLedger:
 
         Each run is priced alone and the prices are added, so the total is what the rows
         come to: a peer's long prompt does not move the caller's tokens into the long-prompt
-        rate. ``partial`` when any run left tokens out.
+        rate. ``partial`` when any run left tokens out: its counts may be missing, or be ones
+        that cannot be usage.
         """
         if not self.spends:
             return own
@@ -2691,9 +2704,34 @@ class PeerLedger:
             partial=(
                 own is None
                 or any(usage.partial for usage in known)
-                or any(spend.unreported_calls > 0 for spend in self.spends)
+                or any(
+                    spend.unreported_calls > 0 or (usage is None and spend.calls_started > 0)
+                    for spend, usage in zip(self.spends, peers, strict=True)
+                )
             ),
         )
+
+
+#: Threads that build peers. Building waits on documents and on MCP servers, up to 30 s for
+#: each document, so a host that hangs would fill the event loop's default pool, where every
+#: community's model calls run. Only peers wait for each other here, and the wait counts
+#: toward their own time limit.
+PEER_BUILD_WORKERS = 4
+_PEER_BUILD_EXECUTOR = ThreadPoolExecutor(
+    max_workers=PEER_BUILD_WORKERS, thread_name_prefix="peer-build"
+)
+
+
+def _no_tool_call_kwargs(choice: ProviderChoice) -> dict[str, Any]:
+    """How to tell a provider that a model call may call no tool, or {} when it has no way.
+
+    Anthropic's own API and OpenRouter have a ``none`` choice. Bedrock documents only
+    ``auto``, ``any`` and ``tool``, for Claude's Messages API and for Converse alike, and
+    that is where every server-mode request goes (``api_key`` is None).
+    """
+    if choice.api_key is None:
+        return {}
+    return {"tool_choice": {"type": "none"} if choice.provider == "anthropic" else "none"}
 
 
 def _create_peer_tool(
@@ -2718,6 +2756,14 @@ def _create_peer_tool(
     # A peer runs in an empty context, so the database mirror a request may name
     # (X-Mirror-ID) is handed over by hand; its tools would read the live databases instead.
     mirror_id = get_active_mirror()
+
+    def databases_of(peer_id: str) -> contextlib.AbstractContextManager[None]:
+        """The request's mirror when it holds the peer's database, else the live one: a
+        mirror is a copy of the communities it was made for and no others."""
+        mirror = get_mirror(mirror_id) if mirror_id else None
+        if mirror_id and mirror and peer_id in mirror.community_ids:
+            return active_mirror_context(mirror_id)
+        return contextlib.nullcontext()
 
     def available() -> list[Peer]:
         return [
@@ -2751,9 +2797,19 @@ def _create_peer_tool(
         spend = ledger.open(ask.community_id, route)
         status_code, error_message = 500, "the peer run ended without an outcome"
         try:
-            with active_mirror_context(mirror_id) if mirror_id else contextlib.nullcontext():
-                # Building fetches documents and lists MCP tools, both blocking.
-                assistant = await asyncio.to_thread(build, ask.community_id)
+            with databases_of(ask.community_id):
+                assistant = await asyncio.get_running_loop().run_in_executor(
+                    _PEER_BUILD_EXECUTOR,
+                    contextvars.copy_context().run,
+                    build,
+                    ask.community_id,
+                )
+                assistant.final_call = FinalCall(
+                    model_call=PEER_FINAL_MODEL_CALL,
+                    is_due=ask.must_answer_now,
+                    instruction=FINAL_ANSWER_INSTRUCTION,
+                    model_kwargs=_no_tool_call_kwargs(route.choice),
+                )
                 config: dict[str, Any] = {}
                 if trace:
                     traced, spend.langfuse_trace_id = _start_trace(
@@ -2788,7 +2844,12 @@ def _create_peer_tool(
                         if event.get("event") == "on_chain_end" and not event.get("parent_ids"):
                             final_state = event.get("data", {}).get("output") or {}
             answer = _peer_answer(final_state)
-            if answer.text.strip():
+            cut_off_by = spend.model_runs.truncated_by
+            if answer.text.strip() and cut_off_by:
+                answer = replace(answer, cut_off=True)
+                status_code = 200
+                error_message = f"the peer's answer was cut off (stop reason {cut_off_by})"
+            elif answer.text.strip():
                 status_code, error_message = 200, None
             else:
                 reason = spend.model_runs.stop_reason or "none"
@@ -2800,8 +2861,13 @@ def _create_peer_tool(
                 status_code, error_message = 504, "the peer ran out of time"
             else:
                 status_code = CLIENT_DISCONNECTED_STATUS
-                error_message = "the reply that asked the peer was cancelled"
+                error_message = "the reply that asked the peer ended first"
             raise
+        except FinalCallIgnored:
+            # The model's doing, not a fault: no answer, as when it writes nothing.
+            status_code = 502
+            error_message = "the peer called a tool in the call that had to be its answer"
+            return PeerAnswer("")
         except Exception as error:
             error_message = classify_model_error(error).detail
             raise
@@ -2815,6 +2881,7 @@ def _create_peer_tool(
         available=available,
         run_peer=run_peer,
         citations=route.choice.cites_sources,
+        calls=ledger.calls,
     )
 
 
@@ -3793,6 +3860,8 @@ def create_community_router(community_id: str) -> APIRouter:
                 status_code=500,
                 detail="Internal server error. Please contact support if the issue persists.",
             ) from e
+        finally:
+            peers.calls.stop()
 
     @router.post(
         "/overview",
@@ -4126,6 +4195,8 @@ def create_community_router(community_id: str) -> APIRouter:
                 status_code=500,
                 detail="Internal server error. Please contact support if the issue persists.",
             ) from e
+        finally:
+            peers.calls.stop()
 
     @router.post(
         "/chat/resume",
@@ -4294,6 +4365,7 @@ def create_community_router(community_id: str) -> APIRouter:
                 carried_citations=pending.carried_citations,
                 browser_runs_answered=pending.runs_after_answer,
                 code_runs_answered=pending.code_runs_after_answer,
+                peer_calls=PeerCalls(made=pending.peer_calls_made),
             ),
             media_type="text/event-stream",
             headers={
@@ -5420,8 +5492,9 @@ async def _stream_ask_response(
     # Per-request id (set by metrics middleware) so the widget can attach feedback.
     request_id = getattr(http_request.state, "request_id", None) if http_request else None
 
+    peers = PeerLedger(http_request, community_id, f"/{community_id}/ask", stream=True)
+
     try:
-        peers = PeerLedger(http_request, community_id, f"/{community_id}/ask", stream=True)
         awm = create_community_assistant(
             community_id,
             byok=byok,
@@ -5707,6 +5780,7 @@ async def _stream_ask_response(
         )
 
     finally:
+        peers.calls.stop()
         _log_unfinished_stream(
             http_request=http_request,
             community_id=community_id,
@@ -5731,6 +5805,7 @@ def _finish_with_tool_request(
     citations: Sequence[CitationMark] = (),
     runs_before: int = 0,
     code_runs_before: int = 0,
+    peer_calls_made: int = 0,
     usage: dict[str, Any] | None = None,
 ) -> Iterator[str]:
     """End run 1 on a browser call: adopt the history, park the call, ask the client to run it.
@@ -5752,7 +5827,7 @@ def _finish_with_tool_request(
     # dead with no way to repair it, because `abandon_pending_call` has nothing to
     # abandon. Build the call first and let it raise while the session is untouched.
     #
-    # The citations and the run count travel with the parked call, so the run that
+    # The citations, the run count and the peer calls travel with the parked call, so the run that
     # answers it continues the reply's numbering and knows its remaining budget.
     # `content` is this run's text with its markers normalized, which the reader would
     # otherwise only ever have in its raw streamed form.
@@ -5761,6 +5836,7 @@ def _finish_with_tool_request(
         carried_citations=citations,
         runs_before=runs_before,
         code_runs_before=code_runs_before,
+        peer_calls_made=peer_calls_made,
     )
     session.replace_history(final_state.get("messages", []) if final_state else [])
     session.set_pending_call(pending)
@@ -5784,6 +5860,7 @@ async def _stream_chat_response(
     browser_runs_answered: int = 0,
     code_runs_answered: int = 0,
     turn_claimed: bool = False,
+    peer_calls: PeerCalls | None = None,
 ) -> AsyncGenerator[str, None]:
     """Stream assistant response as JSON-encoded Server-Sent Events.
 
@@ -5869,6 +5946,10 @@ async def _stream_chat_response(
     reply (`PendingClientCall.runs_code`): a reply with one is shown even when it ends
     with no text, so it is what decides whether an empty ending is an error.
 
+    `peer_calls` is what the reply's earlier runs have used of its limit on asking other
+    assistants (`MAX_PEER_CALLS`): a resume gets it from the parked call, and the analysis run
+    of a handover from the quick run. None for a reply that starts here.
+
     `turn_claimed` is True when the caller already holds `session`'s turn (`begin_turn`):
     a handover claims the session it opens, and a first message that calls
     `start_analysis` keeps its own claim, because releasing and re-claiming across this
@@ -5904,6 +5985,15 @@ async def _stream_chat_response(
     # the request. Hardcoding "/chat" folded every resume, the half that actually spends
     # the credential, into `/chat`'s numbers and made a browser turn's cost unmeasurable.
     metrics_endpoint = endpoint or f"/{community_id}/chat"
+
+    peers = PeerLedger(
+        http_request,
+        community_id,
+        metrics_endpoint,
+        stream=True,
+        conversation_id=session.conversation_id,
+        calls=peer_calls or PeerCalls(),
+    )
 
     # Send session_id immediately so the client captures it even if the
     # stream is truncated by a proxy timeout.
@@ -6001,6 +6091,7 @@ async def _stream_chat_response(
                 declared_client_tools=declared_client_tools,
                 endpoint=endpoint,
                 turn_claimed=True,
+                peer_calls=PeerCalls(made=peers.calls.made),
             )
 
         quick_row_logged = False
@@ -6093,14 +6184,7 @@ async def _stream_chat_response(
             # Only a routed request passes a tier, so a community that does not route
             # calls this exactly as it always did.
             routing_kwargs["tier"] = "quick" if handing_over else tier
-        peers = PeerLedger(
-            http_request,
-            community_id,
-            metrics_endpoint,
-            stream=True,
-            tier=row_tier,
-            conversation_id=session.conversation_id,
-        )
+        peers.tier = row_tier
         awm = create_community_assistant(
             community_id,
             byok=byok,
@@ -6308,6 +6392,7 @@ async def _stream_chat_response(
                 citations=citation_assembler.marks,
                 runs_before=browser_runs_answered,
                 code_runs_before=code_runs_answered,
+                peer_calls_made=peers.calls.made,
                 usage=_usage_for_event(
                     awm,
                     input_tokens=total_input_tokens,
@@ -6592,6 +6677,7 @@ async def _stream_chat_response(
             error_message=failure.detail,
         )
     finally:
+        peers.calls.stop()
         # Released however this generator ends: normal return, error, or the client
         # dropping the connection, which closes the generator and runs this.
         #
