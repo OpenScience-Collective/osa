@@ -25,6 +25,7 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.tools import BaseTool
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from src.agents.base import (
@@ -38,6 +39,7 @@ from src.agents.content import (
     ContentBlock,
     classify_content_blocks_with_indices,
     encode_citation_markers,
+    extract_text,
     normalize_citation_markers,
 )
 from src.agents.model_routing import (
@@ -99,7 +101,7 @@ from src.api.turn_outcome import (
     warning_event,
 )
 from src.assistants import registry
-from src.assistants.community import CommunityAssistant
+from src.assistants.community import CommunityAssistant, referral_link
 from src.assistants.community import PageContext as AgentPageContext
 from src.assistants.registry import AssistantInfo
 from src.core.config.community import (
@@ -140,6 +142,7 @@ from src.core.services.litellm_llm import DEFAULT_PROVIDER as OPENROUTER_DEFAULT
 from src.core.services.litellm_llm import create_openrouter_llm, to_openrouter_model
 from src.core.services.model_errors import classify_model_error, exception_text
 from src.core.services.stream_retry import RetryState, astream_events_with_retry
+from src.knowledge.db import active_mirror_context, get_active_mirror
 from src.knowledge.search import FAQResult, get_citation_stats, list_faq_entries
 from src.metrics.cost import COST_BLOCK_THRESHOLD, COST_WARN_THRESHOLD, MODEL_PRICING, estimate_cost
 from src.metrics.db import (
@@ -162,6 +165,14 @@ from src.metrics.queries import (
 )
 from src.metrics.reply_usage import USAGE_FIELD_DESCRIPTION, ReplyUsage, reply_usage
 from src.tools.client_tools import client_tools_disabled
+from src.tools.peers import (
+    PEER_RECURSION_LIMIT,
+    Peer,
+    PeerAnswer,
+    PeerAsk,
+    PeerSource,
+    create_ask_community_tool,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -2443,6 +2454,385 @@ def _langfuse_trace_metadata(
     return metadata
 
 
+def _start_trace(
+    settings: Settings,
+    community_id: str,
+    user_id: str | None,
+    session_id: str | None,
+    extra_tags: Sequence[str] = (),
+) -> tuple[dict[str, Any] | None, str | None]:
+    """The run config that traces one assistant run in LangFuse, and the trace's id.
+
+    (None, None) when LangFuse is not configured or cannot be set up. The caller checks the
+    reader's usage-sharing choice first.
+    """
+    try:
+        from src.core.services.llm import get_llm_service
+    except ImportError:
+        logger.debug("LangFuse tracing not available (module not installed)")
+        return None, None
+    try:
+        llm_service = get_llm_service(settings)
+        # LangFuse requires a 32-char lowercase hex trace id. It rejects
+        # anything else (such as a community prefix), which leaves the root
+        # span unset: every LLM and tool call then becomes its own trace and
+        # request_log.langfuse_trace_id matches nothing (issue #515). The
+        # community is recorded as a tag instead.
+        trace_id = uuid.uuid4().hex
+        config = llm_service.get_config_with_tracing(trace_id=trace_id)
+        if config.get("callbacks"):
+            metadata = _langfuse_trace_metadata(community_id, user_id, session_id)
+            metadata["langfuse_tags"].extend(extra_tags)
+            config["metadata"] = metadata
+            return config, trace_id
+    except (AttributeError, ValueError, RuntimeError, OSError, ImportError) as e:
+        logger.warning(
+            "LangFuse tracing setup failed for %s: %s, continuing without it",
+            community_id,
+            e,
+            exc_info=True,
+        )
+    return None, None
+
+
+@dataclass
+class PeerSpend:
+    """What one peer run has used so far, read off the peer's own events as they come."""
+
+    peer_id: str
+    route: RequestRoute
+    row_suffix: str
+    started: float = field(default_factory=time.monotonic)
+    seconds: float | None = None
+    status_code: int | None = None
+    langfuse_trace_id: str | None = None
+    tools_called: list[str] = field(default_factory=list)
+    calls_started: int = 0
+    model_runs: ModelRuns = field(default_factory=ModelRuns)
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
+    longest_prompt_tokens: int = 0
+
+    def note(self, event: Any) -> None:
+        """Count one event of the peer's graph."""
+        kind = event.get("event")
+        if kind == "on_chat_model_start":
+            self.calls_started += 1
+        elif kind == "on_tool_start":
+            self.tools_called.append(event.get("name", ""))
+        elif kind == "on_chat_model_end":
+            data = event.get("data", {})
+            input_tokens, output_tokens, cache_read, cache_creation = _extract_token_usage(data)
+            self.input_tokens += input_tokens
+            self.output_tokens += output_tokens
+            self.cache_read_tokens += cache_read
+            self.cache_creation_tokens += cache_creation
+            self.longest_prompt_tokens = max(self.longest_prompt_tokens, input_tokens)
+            self.model_runs.note(data.get("output"))
+
+    @property
+    def unreported_calls(self) -> int:
+        """Model calls whose tokens are not known: cut off part way (a time limit, a reader
+        who left), or finished without saying."""
+        return self.calls_started - self.model_runs.runs + self.model_runs.without_usage
+
+
+@dataclass
+class PeerLedger:
+    """The peers one run of a reply asked: what they spent, and one metrics row for each.
+
+    A handler makes one per run, passes it to ``create_community_assistant`` (which binds
+    ``ask_community`` only for a caller that has one, so no peer runs unaccounted for), and
+    adds it to the usage it tells the reader.
+
+    A peer's row is ``<request id>:peer:<peer id>`` (then ``:2`` for the second time the
+    request asks the same one), under the calling community, which pays. Writing it never
+    touches ``request.state.metrics_logged``: the request still owes its own row, which the
+    metrics middleware writes when the request is not streamed.
+    """
+
+    http_request: Request | None
+    community_id: str
+    endpoint: str
+    stream: bool
+    tier: Tier | None = None
+    conversation_id: str | None = None
+    spends: list[PeerSpend] = field(default_factory=list)
+    _request_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    _times_asked: dict[str, int] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.http_request is None:
+            return
+        state = self.http_request.state
+        self._request_id = getattr(state, "request_id", None) or self._request_id
+        # Kept on the request, since a handover answers one request with two runs, each
+        # with a ledger of its own, and their rows must not share an id.
+        if not hasattr(state, "peer_times_asked"):
+            state.peer_times_asked = self._times_asked
+        self._times_asked = state.peer_times_asked
+
+    def row_id(self, spend: PeerSpend) -> str:
+        """The ``request_id`` of the peer's row."""
+        return self._request_id + spend.row_suffix
+
+    def open(self, peer_id: str, route: RequestRoute) -> PeerSpend:
+        """Start accounting for one run of a peer."""
+        times = self._times_asked[peer_id] = self._times_asked.get(peer_id, 0) + 1
+        spend = PeerSpend(
+            peer_id=peer_id,
+            route=route,
+            row_suffix=f":peer:{peer_id}" + (f":{times}" if times > 1 else ""),
+        )
+        self.spends.append(spend)
+        return spend
+
+    def close(self, spend: PeerSpend, *, status_code: int, error_message: str | None) -> None:
+        """The peer's run has ended, however it did: write its row. Synchronous, so it
+        finishes inside a cancelled task."""
+        spend.seconds = time.monotonic() - spend.started
+        spend.status_code = status_code
+        self._log_row(spend, error_message)
+
+    def _log_row(self, spend: PeerSpend, error_message: str | None) -> None:
+        """Never raises: a peer's answer must not be lost over its bookkeeping."""
+        try:
+            unreported = spend.unreported_calls
+            if unreported and error_message:
+                error_message += f"; tokens of {unreported} model call(s) not reported"
+            spend.model_runs.warn_about_usage(
+                community_id=self.community_id,
+                model=spend.route.model,
+                endpoint=self.endpoint,
+                request_id=self.row_id(spend),
+            )
+            total_tokens = spend.input_tokens + spend.output_tokens
+            has_tokens = total_tokens > 0
+            log_request(
+                RequestLogEntry(
+                    request_id=self.row_id(spend),
+                    timestamp=now_iso(),
+                    endpoint=self.endpoint,
+                    method="POST",
+                    community_id=self.community_id,
+                    duration_ms=round((spend.seconds or 0) * 1000, 1),
+                    status_code=spend.status_code,
+                    model=spend.route.model,
+                    key_source=spend.route.choice.key_source,
+                    tools_called=spend.tools_called,
+                    tool_call_count=len(spend.tools_called),
+                    stream=self.stream,
+                    langfuse_trace_id=spend.langfuse_trace_id,
+                    input_tokens=spend.input_tokens if has_tokens else None,
+                    output_tokens=spend.output_tokens if has_tokens else None,
+                    total_tokens=total_tokens if has_tokens else None,
+                    estimated_cost=(
+                        estimate_cost(
+                            spend.route.model,
+                            spend.input_tokens,
+                            spend.output_tokens,
+                            cache_read_tokens=spend.cache_read_tokens,
+                            cache_creation_tokens=spend.cache_creation_tokens,
+                            longest_prompt_tokens=spend.longest_prompt_tokens,
+                        )
+                        if has_tokens
+                        else None
+                    ),
+                    error_message=error_message,
+                    tier=self.tier,
+                    conversation_id=self.conversation_id,
+                    share_usage=_shares_usage(self.http_request),
+                )
+            )
+        except Exception:
+            logger.exception(
+                "Failed to log the metrics of a peer run (community=%s, peer=%s)",
+                self.community_id,
+                spend.peer_id,
+            )
+
+    def add_to(self, own: ReplyUsage | None) -> ReplyUsage | None:
+        """The usage to tell the reader: the reply's own and its peers' together.
+
+        Each run is priced alone and the prices are added, so the total is what the rows
+        come to: a peer's long prompt does not move the caller's tokens into the long-prompt
+        rate. ``partial`` when any run left tokens out.
+        """
+        if not self.spends:
+            return own
+        peers = [
+            _safe_reply_usage(
+                spend.route.model,
+                input_tokens=spend.input_tokens,
+                output_tokens=spend.output_tokens,
+                cache_read_tokens=spend.cache_read_tokens,
+                cache_creation_tokens=spend.cache_creation_tokens,
+                longest_prompt_tokens=spend.longest_prompt_tokens,
+                model_runs=spend.model_runs,
+                community_id=self.community_id,
+                request_id=self.row_id(spend),
+            )
+            for spend in self.spends
+        ]
+        known = [usage for usage in (own, *peers) if usage is not None]
+        if not known:
+            return None
+        costs = [usage.estimated_cost for usage in known]
+        return ReplyUsage(
+            input_tokens=sum(usage.input_tokens for usage in known),
+            output_tokens=sum(usage.output_tokens for usage in known),
+            cache_read_tokens=sum(usage.cache_read_tokens for usage in known),
+            cache_creation_tokens=sum(usage.cache_creation_tokens for usage in known),
+            estimated_cost=(
+                None if None in costs else round(sum(cost for cost in costs if cost), 6)
+            ),
+            partial=(
+                own is None
+                or any(usage.partial for usage in known)
+                or any(spend.unreported_calls > 0 for spend in self.spends)
+            ),
+        )
+
+
+def _create_peer_tool(
+    community_id: str,
+    route: RequestRoute,
+    ledger: PeerLedger,
+    *,
+    byok: ByokCredential | None,
+    user_id: str | None,
+    session_id: str | None,
+    trace: bool,
+) -> BaseTool | None:
+    """The ``ask_community`` tool for a request, or None when there is nobody else to ask.
+
+    A peer runs on ``route``, which is where the caller's own request goes: the same
+    credential, model and user id. It is never routed as a request of its own. The reader's
+    page is not among the peer's origins, so that would be refused, and whether this reader
+    may spend this credential was decided when the caller was routed. What stays the
+    peer's own is its prompt, tools, documents and reasoning level.
+    """
+    settings = get_settings()
+    # A peer runs in an empty context, so the database mirror a request may name
+    # (X-Mirror-ID) is handed over by hand; its tools would read the live databases instead.
+    mirror_id = get_active_mirror()
+
+    def available() -> list[Peer]:
+        return [
+            Peer(
+                id=info.id, name=info.name, link=link[1] if (link := referral_link(info)) else None
+            )
+            for info in registry.list_available()
+            if info.id != community_id
+        ]
+
+    def build(peer_id: str) -> CommunityAssistant:
+        config = registry.get_community_config(peer_id)
+        # No page context, client tools, tier or extra instructions, and no ask_community:
+        # a peer cannot ask a peer.
+        return registry.create_assistant(
+            peer_id,
+            model=_build_chat_model(
+                route,
+                community_id,
+                byok=byok,
+                user_id=user_id,
+                reasoning_effort=config.reasoning_effort if config else None,
+            ),
+            citations=route.choice.cites_sources,
+            tagged_citations=route.choice.tags_citations,
+            model_id=route.offered_model_id,
+            allow_mcp_images=route.choice.takes_native_blocks,
+        )
+
+    async def run_peer(ask: PeerAsk) -> PeerAnswer:
+        spend = ledger.open(ask.community_id, route)
+        status_code, error_message = 500, "the peer run ended without an outcome"
+        try:
+            with active_mirror_context(mirror_id) if mirror_id else contextlib.nullcontext():
+                # Building fetches documents and lists MCP tools, both blocking.
+                assistant = await asyncio.to_thread(build, ask.community_id)
+                config: dict[str, Any] = {}
+                if trace:
+                    traced, spend.langfuse_trace_id = _start_trace(
+                        settings, community_id, user_id, session_id, [f"peer:{ask.community_id}"]
+                    )
+                    config = traced or {}
+                config["callbacks"] = [*ask.callbacks, *config.get("callbacks", [])]
+                config["recursion_limit"] = PEER_RECURSION_LIMIT
+                state = {
+                    "messages": [HumanMessage(content=ask.question)],
+                    "retrieved_docs": [],
+                    "tool_calls": [],
+                }
+                final_state: dict[str, Any] = {}
+                # Streamed like the caller's own run: it gives the tokens of each model call
+                # as it ends, and a streamed call can be stopped part way.
+                async with contextlib.aclosing(
+                    astream_events_with_retry(
+                        assistant.build_graph(),
+                        state,
+                        config,
+                        community_id=ask.community_id,
+                        model=route.model,
+                        endpoint=ledger.endpoint,
+                        request_id=ledger.row_id(spend),
+                        session_id=session_id,
+                        retry_state=RetryState(),
+                    )
+                ) as events:
+                    async for event in events:
+                        spend.note(event)
+                        if event.get("event") == "on_chain_end" and not event.get("parent_ids"):
+                            final_state = event.get("data", {}).get("output") or {}
+            answer = _peer_answer(final_state)
+            if answer.text.strip():
+                status_code, error_message = 200, None
+            else:
+                reason = spend.model_runs.stop_reason or "none"
+                status_code = 502
+                error_message = f"the peer wrote no answer (stop reason {reason})"
+            return answer
+        except asyncio.CancelledError:
+            if ask.timed_out:
+                status_code, error_message = 504, "the peer ran out of time"
+            else:
+                status_code = CLIENT_DISCONNECTED_STATUS
+                error_message = "the reply that asked the peer was cancelled"
+            raise
+        except Exception as error:
+            error_message = classify_model_error(error).detail
+            raise
+        finally:
+            ledger.close(spend, status_code=status_code, error_message=error_message)
+
+    if not available():
+        return None
+    return create_ask_community_tool(
+        caller_id=community_id,
+        available=available,
+        run_peer=run_peer,
+        citations=route.choice.cites_sources,
+    )
+
+
+def _peer_answer(final_state: dict[str, Any]) -> PeerAnswer:
+    """A peer's answer from its finished state: the text of its last message without the
+    ``[n]`` markers a reader would get, which would number sources the caller does not have,
+    and the sources behind them."""
+    messages = final_state.get("messages") or []
+    if not messages or not isinstance(messages[-1], AIMessage):
+        return PeerAnswer("")
+    content = messages[-1].content
+    _marked_text, citations = _build_answer_with_citations(content)
+    return PeerAnswer(
+        text=extract_text(content),
+        sources=[PeerSource(c.source, c.title, c.cited_text) for c in citations],
+    )
+
+
 def create_community_assistant(
     community_id: str,
     byok: ByokCredential | None = None,
@@ -2457,6 +2847,7 @@ def create_community_assistant(
     tier: Tier | None = None,
     additional_instructions: str = "",
     trace: bool = True,
+    peer_ledger: PeerLedger | None = None,
 ) -> AssistantWithMetrics:
     """Create a community assistant instance with authorization checks.
 
@@ -2491,6 +2882,9 @@ def create_community_assistant(
             gets the community's ``plan_first_instructions`` on the same terms (see
             ``src.agents.plan_first``).
         additional_instructions: Extra text for the system prompt.
+        peer_ledger: Where the peers this assistant asks are accounted for. With one, and
+            ``Settings.ask_community_enabled``, the assistant gets the ``ask_community``
+            tool; without one it cannot ask a peer.
 
     Returns:
         AssistantWithMetrics containing the assistant, resolved model, and key source.
@@ -2577,9 +2971,24 @@ def create_community_assistant(
             part for part in (additional_instructions, plan_first) if part
         )
 
+    peer_tool = (
+        _create_peer_tool(
+            community_id,
+            route,
+            peer_ledger,
+            byok=byok,
+            user_id=user_id,
+            session_id=session_id,
+            trace=trace,
+        )
+        if settings.ask_community_enabled and peer_ledger is not None
+        else None
+    )
+
     assistant = registry.create_assistant(
         community_id,
         model=model,
+        additional_tools=[peer_tool] if peer_tool else None,
         preload_docs=preload_docs,
         page_context=agent_page_context,
         # Tools return citable search_result blocks on every path: native citations
@@ -2606,34 +3015,9 @@ def create_community_assistant(
     )
 
     # Wire LangFuse tracing if configured, unless the reader opted out of usage sharing
-    langfuse_config = None
-    langfuse_trace_id = None
-    if trace:
-        try:
-            from src.core.services.llm import get_llm_service
-        except ImportError:
-            logger.debug("LangFuse tracing not available (module not installed)")
-        else:
-            try:
-                llm_service = get_llm_service(settings)
-                # LangFuse requires a 32-char lowercase hex trace id. It rejects
-                # anything else (such as a community prefix), which leaves the root
-                # span unset: every LLM and tool call then becomes its own trace and
-                # request_log.langfuse_trace_id matches nothing (issue #515). The
-                # community is recorded as a tag instead.
-                trace_id = uuid.uuid4().hex
-                config = llm_service.get_config_with_tracing(trace_id=trace_id)
-                if config.get("callbacks"):
-                    config["metadata"] = _langfuse_trace_metadata(community_id, user_id, session_id)
-                    langfuse_config = config
-                    langfuse_trace_id = trace_id
-            except (AttributeError, ValueError, RuntimeError, OSError, ImportError) as e:
-                logger.warning(
-                    "LangFuse tracing setup failed for %s: %s, continuing without it",
-                    community_id,
-                    e,
-                    exc_info=True,
-                )
+    langfuse_config, langfuse_trace_id = (
+        _start_trace(settings, community_id, user_id, session_id) if trace else (None, None)
+    )
 
     return AssistantWithMetrics(
         assistant=assistant,
@@ -2855,10 +3239,11 @@ def _reply_usage_of(
     community_id: str,
     awm: AssistantWithMetrics,
     agent_result: AgentResult,
+    peers: PeerLedger,
 ) -> ReplyUsage | None:
     """The usage for the response to a request that is not streamed, from the tokens of
-    this request's own messages only (``_extract_agent_result``)."""
-    return _safe_reply_usage(
+    this request's own messages only (``_extract_agent_result``) and of the peers it asked."""
+    own = _safe_reply_usage(
         awm.model,
         input_tokens=agent_result.input_tokens,
         output_tokens=agent_result.output_tokens,
@@ -2869,6 +3254,7 @@ def _reply_usage_of(
         community_id=community_id,
         request_id=getattr(http_request.state, "request_id", None),
     )
+    return peers.add_to(own)
 
 
 def _usage_for_event(
@@ -2882,9 +3268,10 @@ def _usage_for_event(
     model_runs: ModelRuns,
     community_id: str,
     request_id: str | None,
+    peers: PeerLedger,
 ) -> dict[str, Any] | None:
     """The ``usage`` for a stream's ``done`` or ``tool_request`` event: the tokens of the
-    run it ends, as a dict, or None when there is nothing to tell (no model, no tokens, or
+    run it ends and of the peers that run asked, as a dict, or None when there is nothing to tell (no model, no tokens, or
     a request ``reply_usage`` leaves out)."""
     usage = _safe_reply_usage(
         awm.model if awm else None,
@@ -2897,6 +3284,7 @@ def _usage_for_event(
         community_id=community_id,
         request_id=request_id,
     )
+    usage = peers.add_to(usage)
     return usage.model_dump(mode="json") if usage else None
 
 
@@ -3357,6 +3745,7 @@ def create_community_router(community_id: str) -> APIRouter:
             )
 
         awm: AssistantWithMetrics | None = None
+        peers = PeerLedger(http_request, community_id, f"/{community_id}/ask", stream=False)
         try:
             awm = create_community_assistant(
                 community_id,
@@ -3366,6 +3755,7 @@ def create_community_router(community_id: str) -> APIRouter:
                 requested_model=body.model,
                 page_context=body.page_context,
                 trace=body.share_usage,
+                peer_ledger=peers,
             )
             messages = [HumanMessage(content=body.question)]
             result = await awm.assistant.ainvoke(messages, config=awm.langfuse_config)
@@ -3383,7 +3773,7 @@ def create_community_router(community_id: str) -> APIRouter:
                 request_id=getattr(http_request.state, "request_id", None),
                 model=awm.model,
                 warnings=warnings,
-                usage=_reply_usage_of(http_request, community_id, awm, ar),
+                usage=_reply_usage_of(http_request, community_id, awm, ar, peers),
             )
 
         except UnansweredReply as unanswered:
@@ -3659,6 +4049,13 @@ def create_community_router(community_id: str) -> APIRouter:
             )
 
         awm: AssistantWithMetrics | None = None
+        peers = PeerLedger(
+            http_request,
+            community_id,
+            f"/{community_id}/chat",
+            stream=False,
+            conversation_id=session.conversation_id,
+        )
         try:
             awm = create_community_assistant(
                 community_id,
@@ -3669,6 +4066,7 @@ def create_community_router(community_id: str) -> APIRouter:
                 page_context=body.page_context,
                 session_id=session.session_id,
                 trace=body.share_usage,
+                peer_ledger=peers,
             )
             result = await awm.assistant.ainvoke(session.messages, config=awm.langfuse_config)
 
@@ -3700,7 +4098,7 @@ def create_community_router(community_id: str) -> APIRouter:
                 request_id=getattr(http_request.state, "request_id", None),
                 model=awm.model,
                 warnings=warnings,
-                usage=_reply_usage_of(http_request, community_id, awm, ar),
+                usage=_reply_usage_of(http_request, community_id, awm, ar, peers),
             )
 
         except UnansweredReply as unanswered:
@@ -4981,7 +5379,8 @@ async def _stream_ask_response(
         data: {"event": "warning", "message": "...", "code": "cut_off"}  (optional, before done;
                `codes` lists every kind when more than one applies)
         data: {"event": "done", "request_id": "...", "model": "...", "content": "final answer", "citations": [...],
-               "usage": {...}}  (`usage`: this request's tokens, cache tokens and estimated cost, or null;
+               "usage": {...}}  (`usage`: this request's tokens, cache tokens and estimated cost, those of
+               the assistants it asked included, or null;
                see ReplyUsage, whose `input_tokens` includes the cached ones)
         data: {"event": "error", "message": "error text", "error_id": "...", "request_id": "...",
                "retryable": true, "suggested_model": {"id": "claude-haiku-5-5", "label": "..."}}
@@ -5022,6 +5421,7 @@ async def _stream_ask_response(
     request_id = getattr(http_request.state, "request_id", None) if http_request else None
 
     try:
+        peers = PeerLedger(http_request, community_id, f"/{community_id}/ask", stream=True)
         awm = create_community_assistant(
             community_id,
             byok=byok,
@@ -5031,6 +5431,7 @@ async def _stream_ask_response(
             preload_docs=True,
             page_context=page_context,
             trace=_shares_usage(http_request),
+            peer_ledger=peers,
         )
         graph = awm.assistant.build_graph()
 
@@ -5185,6 +5586,7 @@ async def _stream_ask_response(
                 model_runs=model_runs,
                 community_id=community_id,
                 request_id=request_id,
+                peers=peers,
             ),
         }
         yield f"data: {json.dumps(sse_event)}\n\n"
@@ -5403,7 +5805,7 @@ async def _stream_chat_response(
                `codes` lists every kind when more than one applies)
         data: {"event": "done", "session_id": "...", "request_id": "...", "model": "...", "content": "final answer", "citations": [...],
                "usage": {...}, "mode": "quick"}  (`usage`: this run's tokens, cache tokens and
-               estimated cost, or null; see ReplyUsage, whose `input_tokens` includes the
+               estimated cost, those of the assistants it asked included, or null; see ReplyUsage, whose `input_tokens` includes the
                cached ones; `mode`: "quick" or "analysis", the tier the turn ran on, present
                only on a request that is routed between the two)
         data: {"event": "error", "message": "error text", "error_id": "...", "request_id": "...",
@@ -5691,6 +6093,14 @@ async def _stream_chat_response(
             # Only a routed request passes a tier, so a community that does not route
             # calls this exactly as it always did.
             routing_kwargs["tier"] = "quick" if handing_over else tier
+        peers = PeerLedger(
+            http_request,
+            community_id,
+            metrics_endpoint,
+            stream=True,
+            tier=row_tier,
+            conversation_id=session.conversation_id,
+        )
         awm = create_community_assistant(
             community_id,
             byok=byok,
@@ -5703,6 +6113,7 @@ async def _stream_chat_response(
             browser_runs_left=MAX_BROWSER_RUNS_PER_REPLY - browser_runs_answered,
             session_id=session.session_id,
             trace=_shares_usage(http_request),
+            peer_ledger=peers,
             **routing_kwargs,
         )
         if handing_over:
@@ -5907,6 +6318,7 @@ async def _stream_chat_response(
                     model_runs=model_runs,
                     community_id=community_id,
                     request_id=request_id,
+                    peers=peers,
                 ),
             ):
                 yield sse_line
@@ -6053,6 +6465,7 @@ async def _stream_chat_response(
                 model_runs=model_runs,
                 community_id=community_id,
                 request_id=request_id,
+                peers=peers,
             ),
         }
         if tier is not None:
