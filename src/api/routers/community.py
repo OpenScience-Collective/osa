@@ -149,6 +149,7 @@ from src.core.services.stream_retry import RetryState, astream_events_with_retry
 from src.knowledge.db import active_mirror_context, get_active_mirror
 from src.knowledge.mirror import get_mirror
 from src.knowledge.search import FAQResult, get_citation_stats, list_faq_entries
+from src.metrics.budget import DailySpendGate
 from src.metrics.cost import COST_BLOCK_THRESHOLD, COST_WARN_THRESHOLD, MODEL_PRICING, estimate_cost
 from src.metrics.db import (
     PEER_ROW_MARK,
@@ -2549,12 +2550,17 @@ class PeerSpend:
         return self.calls_started - self.model_runs.runs + self.model_runs.without_usage
 
 
+#: Whether a community's budget for today is spent, for the runs that could ask a peer.
+_daily_spend_gate = DailySpendGate()
+
+
 @dataclass
 class PeerLedger:
     """The peers one run of a reply asked: what they spent, and one metrics row for each.
 
-    A handler makes one per run, passes it to ``create_community_assistant`` (which binds
-    ``ask_community`` only for a caller that has one, so no peer runs unaccounted for),
+    A handler makes one per run, awaits ``check_budget``, passes it to
+    ``create_community_assistant`` (which binds ``ask_community`` only for a caller that has
+    one, so no peer runs unaccounted for, and only while ``budget_spent`` is False),
     adds it to the usage it tells the reader, and calls ``calls.stop()`` in its ``finally``,
     so that no peer outlives the run. ``calls`` is the reply's, shared by its runs.
 
@@ -2573,6 +2579,7 @@ class PeerLedger:
     conversation_id: str | None = None
     calls: PeerCalls = field(default_factory=PeerCalls)
     spends: list[PeerSpend] = field(default_factory=list)
+    budget_spent: bool = False
     _request_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     _times_asked: dict[str, int] = field(default_factory=dict)
 
@@ -2586,6 +2593,20 @@ class PeerLedger:
         if not hasattr(state, "peer_times_asked"):
             state.peer_times_asked = self._times_asked
         self._times_asked = state.peer_times_asked
+
+    async def check_budget(self, byok: ByokCredential | None) -> None:
+        """Set ``budget_spent``, once, before the run's assistant is built.
+
+        A run that crosses the limit later finishes. A request on the caller's own key does
+        not spend the community's budget and is not checked, and with the setting off there
+        is no tool to withhold, so nothing is read.
+        """
+        if byok is not None or not get_settings().ask_community_enabled:
+            return
+        config = registry.get_community_config(self.community_id)
+        if config is None or config.budget is None:
+            return
+        self.budget_spent = await _daily_spend_gate.is_spent(self.community_id, config.budget)
 
     def row_id(self, spend: PeerSpend) -> str:
         """The ``request_id`` of the peer's row."""
@@ -2952,7 +2973,8 @@ def create_community_assistant(
         additional_instructions: Extra text for the system prompt.
         peer_ledger: Where the peers this assistant asks are accounted for. With one, and
             ``Settings.ask_community_enabled``, the assistant gets the ``ask_community``
-            tool; without one it cannot ask a peer.
+            tool, unless the community's daily budget is spent (``PeerLedger.check_budget``);
+            without one it cannot ask a peer.
 
     Returns:
         AssistantWithMetrics containing the assistant, resolved model, and key source.
@@ -3049,7 +3071,9 @@ def create_community_assistant(
             session_id=session_id,
             trace=trace,
         )
-        if settings.ask_community_enabled and peer_ledger is not None
+        if settings.ask_community_enabled
+        and peer_ledger is not None
+        and not peer_ledger.budget_spent
         else None
     )
 
@@ -3815,6 +3839,7 @@ def create_community_router(community_id: str) -> APIRouter:
         awm: AssistantWithMetrics | None = None
         peers = PeerLedger(http_request, community_id, f"/{community_id}/ask", stream=False)
         try:
+            await peers.check_budget(byok)
             awm = create_community_assistant(
                 community_id,
                 byok=byok,
@@ -4127,6 +4152,7 @@ def create_community_router(community_id: str) -> APIRouter:
             conversation_id=session.conversation_id,
         )
         try:
+            await peers.check_budget(byok)
             awm = create_community_assistant(
                 community_id,
                 byok=byok,
@@ -5515,6 +5541,7 @@ async def _stream_ask_response(
     peers = PeerLedger(http_request, community_id, f"/{community_id}/ask", stream=True)
 
     try:
+        await peers.check_budget(byok)
         awm = create_community_assistant(
             community_id,
             byok=byok,
@@ -6202,6 +6229,7 @@ async def _stream_chat_response(
             # calls this exactly as it always did.
             routing_kwargs["tier"] = "quick" if handing_over else tier
         peers.tier = row_tier
+        await peers.check_budget(byok)
         awm = create_community_assistant(
             community_id,
             byok=byok,
