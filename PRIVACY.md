@@ -76,7 +76,8 @@ a restart or a busy server clears it sooner.
 Figures are not kept, and the conversation is never written to disk.
 
 **On the OSA server, on disk: usage metrics.**
-One row per request, and one more for each other assistant that was asked, which names that assistant.
+One row per request, one more when a quick answer hands over to the analysis model,
+and one more for each other assistant that was asked, which names that assistant.
 A row holds:
 the time, the community, the endpoint, the model, token counts, the estimated cost,
 the names of the tools used, the status, the duration,
@@ -104,7 +105,9 @@ It is kept for five years, then deleted automatically.
 
 **Server logs.**
 They do not record your questions or the replies as such.
-They hold errors, request paths and status codes.
+They hold errors, request paths and status codes,
+and a line when one community's assistant asked another, with how long it took and how long the texts were,
+but not the texts.
 A line about a failure can also hold what failed:
 the search words a lookup was running, the address of a page being read (the page you shared),
 and the error text a provider returned.
