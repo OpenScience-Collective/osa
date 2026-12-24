@@ -45,6 +45,7 @@ communities:
 | id | string | Yes | Unique identifier (kebab-case) |
 | name | string | Yes | Display name |
 | description | string | Yes | Short description |
+| referral | string | No | One line, 1 to 200 characters: what a reader can get from this assistant. Every other assistant's system prompt lists it under "Other OSA assistants" with a link (`links.demo`, else `links.homepage`), so it knows when to send a reader here. Unset means `description` |
 | status | string | No | 'available', 'beta', or 'coming_soon' (default: 'available') |
 | default_model | string | No | Model the community runs when a request names none: a model class (`haiku`, `sonnet`, `luna`; see `MODEL_CLASSES` in `src/core/services/anthropic_models.py`) or an offered model id. A class means the model it is today, so a generation change is made once, there |
 | quick_model, analysis_model | string | No | Route turns between two models: the quick model answers most turns, and a turn that asks to run code, plot or analyze is handed to the analysis model in a new session. Both or neither; each a model class or offered model id; `extensions.client_tools` must configure `execute_code`. Applies only to a streamed request that declares `execute_code` and names no `model`. See `src/agents/model_routing.py` and `docs/community-widget.md`, "Quick answers and analysis" |

@@ -121,6 +121,8 @@ src/assistants/
 id: my-tool
 name: My Tool
 description: A research tool for neuroscience
+# Optional: what the other assistants say a reader can get here (one line, 200 characters at most)
+referral: "Analysis of neuroscience recordings with My Tool: importing data, statistics, and scripting."
 status: available
 
 # By default, every community runs on the platform's shared Amazon Bedrock key.

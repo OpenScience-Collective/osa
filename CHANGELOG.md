@@ -13,6 +13,12 @@ the version being released and start a new `[Unreleased]` section above it.
 
 ## [Unreleased]
 
+### Added
+
+- **Every assistant knows what the others cover (#790)**: each system prompt gains an "Other OSA assistants" section, built from the registry, with one line and a link per other available community and a short rule for when to refer a reader.
+  The line is the community's new optional `referral` field (one line, 200 characters at most), or its `description`; the link is its assistant page, or its project website when it has none.
+  The NWB assistant, which declines unrelated questions, now names the assistant that covers one.
+
 ## [0.8.23] - 2026-12-07
 
 ### Added
