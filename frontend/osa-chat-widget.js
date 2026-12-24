@@ -15136,11 +15136,12 @@
 
   // What a tool call is doing, read from the tool's name alone, never its arguments
   // (which can be long, or private): {kind, label}, kind being 'search', 'code',
-  // 'render', 'work', 'ask' or 'other'. `communityName` is the `community_name` of an
-  // ask_community call's tool_start, and nothing else reads it. `phase` is 'writing' while the model writes the call
-  // and 'running' once it runs; only code reads differently in the two. The widget's
-  // own community id is left out, since in its widget every tool is about it:
-  // retrieve_nwb_docs reads "Looking up documentation...".
+  // 'render', 'work', 'ask' or 'other'. `phase` is 'writing' while the model writes the
+  // call and 'running' once it runs; only code and ask_community read differently in the
+  // two. `communityName` is the `community_name` of an ask_community call's tool_start,
+  // and no other tool's label uses it. The widget's own community id is left out, since
+  // in its widget every tool is about it: retrieve_nwb_docs reads "Looking up
+  // documentation...".
   function classifyToolActivity(name, phase, communityId, communityName) {
     if (name === 'ask_community') return { kind: 'ask', label: askingLabel(communityName) };
     const has = (table, key) => Object.prototype.hasOwnProperty.call(table, key);
