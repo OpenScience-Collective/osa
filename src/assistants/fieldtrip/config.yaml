@@ -4,6 +4,8 @@
 id: fieldtrip
 name: FieldTrip
 description: MATLAB toolbox for MEG, EEG, and iEEG analysis
+# What the other assistants' prompts say a reader can get here (one line, 200 characters at most)
+referral: "MEG, EEG and iEEG analysis in MATLAB with FieldTrip: ft_ functions and cfg options, preprocessing, source reconstruction, and cluster-based permutation statistics."
 status: available
 # default_model names a model class (haiku, sonnet or luna), not a version. OSA moves each class
 # to the newest model of its kind (MODEL_CLASSES in src/core/services/anthropic_models.py), so

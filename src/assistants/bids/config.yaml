@@ -4,6 +4,8 @@
 id: bids
 name: BIDS (Brain Imaging Data Structure)
 description: Standard for organizing and describing neuroimaging and behavioral data
+# What the other assistants' prompts say a reader can get here (one line, 200 characters at most)
+referral: "The BIDS standard: file naming, folder layout, required files, sidecars and metadata for each modality, the BIDS validator, and converting data to BIDS."
 status: available
 
 # External links for dashboard and discovery
