@@ -2,7 +2,8 @@
 
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
 from langchain_core.language_models import BaseChatModel
@@ -103,6 +104,29 @@ def _validated_client_args(
         return args, "; ".join(problems)[:500]
 
 
+@dataclass(frozen=True)
+class FinalCall:
+    """When a run must end: the model call that has to answer instead of calling a tool.
+
+    Attributes:
+        model_call: The run's last allowed model call, counted from one.
+        is_due: Asked before each model call; True makes that call the last one too.
+        instruction: What the model is told for that call, as a message after the
+            conversation. It is not kept in the graph's state.
+        model_kwargs: Extra arguments for that call, such as the provider's way to say that
+            no tool may be called. Left out when the agent has no tools.
+    """
+
+    model_call: int
+    is_due: Callable[[], bool]
+    instruction: str
+    model_kwargs: Mapping[str, Any] = field(default_factory=dict)
+
+
+class FinalCallIgnored(Exception):
+    """The model called a tool in the call that had to be its answer."""
+
+
 def count_conversation_tokens(messages: Sequence[BaseMessage]) -> int:
     """Approximate tokens for a conversation that may carry images.
 
@@ -155,6 +179,8 @@ class BaseAgent(ABC):
         self.tools = list(tools) if tools else []
         self.system_prompt = system_prompt
         self.max_conversation_tokens = max_conversation_tokens
+        #: Set by a caller whose run has to answer in time (a peer, ``src.tools.peers``).
+        self.final_call: FinalCall | None = None
 
         if client_tool_names is not None:
             self.client_tool_names = set(client_tool_names)
@@ -267,7 +293,16 @@ class BaseAgent(ABC):
     def _agent_node(self, state: BaseAgentState) -> dict[str, Any]:
         """Main agent node that processes messages and generates responses."""
         messages = self._prepare_messages(state)
-        response = self.model_with_tools.invoke(messages)
+        final = self._final_call_due(state)
+        if final is None:
+            response = self.model_with_tools.invoke(messages)
+        else:
+            response = self.model_with_tools.invoke(
+                [*messages, HumanMessage(content=final.instruction)],
+                **(final.model_kwargs if self.tools else {}),
+            )
+            if getattr(response, "tool_calls", None):
+                raise FinalCallIgnored
 
         # Track tool calls if any
         tool_calls = state.get("tool_calls", [])
@@ -284,6 +319,14 @@ class BaseAgent(ABC):
             "messages": [response],
             "tool_calls": tool_calls,
         }
+
+    def _final_call_due(self, state: BaseAgentState) -> FinalCall | None:
+        """``self.final_call`` when the model call about to be made is the last one."""
+        final = self.final_call
+        if final is None:
+            return None
+        made = sum(isinstance(message, AIMessage) for message in state.get("messages", []))
+        return final if made + 1 >= final.model_call or final.is_due() else None
 
     def _prepare_messages(self, state: BaseAgentState) -> list[BaseMessage]:
         """Prepare messages for the model, including system prompt.

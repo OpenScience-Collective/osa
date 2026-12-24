@@ -164,6 +164,13 @@ class Settings(BaseSettings):
         description="Default temperature for LLM responses (0.0 - 1.0)",
     )
 
+    ask_community_enabled: bool = Field(
+        default=False,
+        description="ASK_COMMUNITY_ENABLED: give every assistant the ask_community tool, "
+        "which asks another community's assistant on the asking request's key and model "
+        "(src.tools.peers). Off, assistants only refer the reader to each other",
+    )
+
     # Observability
     langfuse_public_key: str | None = Field(default=None, description="LangFuse public key")
     langfuse_secret_key: str | None = Field(default=None, description="LangFuse secret key")

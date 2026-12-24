@@ -2,7 +2,14 @@
 
 import pytest
 
-from src.metrics.db import RequestLogEntry, get_metrics_connection, init_metrics_db, log_request
+from src.metrics import queries
+from src.metrics.db import (
+    PEER_ROW_MARK,
+    RequestLogEntry,
+    get_metrics_connection,
+    init_metrics_db,
+    log_request,
+)
 
 
 @pytest.fixture
@@ -301,3 +308,98 @@ class TestGetTokenBreakdown:
             assert result["by_key_source"] == []
         finally:
             conn.close()
+
+
+class TestPeerRows:
+    """An assistant that another one asked has a row of its own: it costs, and is no request."""
+
+    @pytest.fixture
+    def conn(self, tmp_path):
+        path = tmp_path / "metrics.db"
+        init_metrics_db(path)
+
+        def row(request_id: str, **fields) -> None:
+            entry = {
+                "timestamp": "2025-01-15T10:00:00+00:00",
+                "endpoint": "/hed/chat",
+                "method": "POST",
+                "community_id": "hed",
+                "duration_ms": 100.0,
+                "status_code": 200,
+                "model": "claude-haiku-5-5",
+                "input_tokens": 100,
+                "output_tokens": 10,
+                "total_tokens": 110,
+                "estimated_cost": 0.5,
+                "key_source": "platform",
+                "tool_call_count": 1,
+                "tier": "quick",
+                "conversation_id": "conv-a",
+            }
+            log_request(RequestLogEntry(request_id=request_id, **{**entry, **fields}), path)
+
+        row("r1")
+        failed = {
+            "status_code": 504,
+            "error_message": "the peer ran out of time",
+            "duration_ms": 45_000.0,
+            "tool_call_count": 9,
+            "langfuse_trace_id": "f" * 32,
+        }
+        row(f"r1{PEER_ROW_MARK}nemar", **failed)
+        row(f"r1{PEER_ROW_MARK}nemar:2", **failed)
+        conn = get_metrics_connection(path)
+        yield conn
+        conn.close()
+
+    def test_the_summary_adds_their_cost_and_not_their_count(self, conn) -> None:
+        summary = queries.get_community_summary("hed", conn)
+
+        assert (summary["total_requests"], summary["error_rate"]) == (1, 0.0)
+        assert summary["avg_duration_ms"] == 100.0
+        assert summary["top_models"] == [{"model": "claude-haiku-5-5", "count": 1}]
+        assert (summary["total_tokens"], summary["total_estimated_cost"]) == (330, 1.5)
+
+    def test_so_do_the_usage_buckets_the_overview_and_the_breakdown(self, conn) -> None:
+        (bucket,) = queries.get_usage_stats("hed", "daily", conn)["buckets"]
+        assert (bucket["requests"], bucket["errors"], bucket["avg_duration_ms"]) == (1, 0, 100.0)
+        assert (bucket["tokens"], bucket["estimated_cost"]) == (330, 1.5)
+
+        overview = queries.get_overview(conn)
+        assert (overview["total_requests"], overview["error_rate"]) == (1, 0.0)
+        assert (overview["total_tokens"], overview["total_estimated_cost"]) == (330, 1.5)
+        (community,) = overview["communities"]
+        assert (community["requests"], community["tokens"]) == (1, 330)
+
+        breakdown = queries.get_token_breakdown(conn, "hed")
+        for (entry,) in (breakdown["by_model"], breakdown["by_key_source"]):
+            assert (entry["requests"], entry["total_tokens"]) == (1, 330)
+
+    def test_the_public_figures_leave_them_out(self, conn) -> None:
+        overview = queries.get_public_overview(conn)
+        assert (overview["total_requests"], overview["error_rate"]) == (1, 0.0)
+        (community,) = overview["communities"]
+        assert (community["requests"], community["error_rate"]) == (1, 0.0)
+
+        summary = queries.get_public_community_summary("hed", conn)
+        assert (summary["total_requests"], summary["error_rate"]) == (1, 0.0)
+
+        (bucket,) = queries.get_public_usage_stats("hed", "daily", conn)["buckets"]
+        assert (bucket["requests"], bucket["errors"]) == (1, 0)
+
+    def test_the_quality_figures_leave_them_out(self, conn) -> None:
+        (bucket,) = queries.get_quality_metrics("hed", conn)["buckets"]
+        for quality in (bucket, queries.get_quality_summary("hed", conn)):
+            assert quality["error_rate"] == 0.0 and quality["agent_errors"] == 0
+            assert quality["avg_tool_calls"] == 1.0
+            assert quality["p50_duration_ms"] == quality["p95_duration_ms"] == 100.0
+        assert (bucket["requests"], bucket["traced_requests"]) == (1, 0)
+
+    def test_a_conversation_pays_for_them_and_has_no_extra_turn(self, conn) -> None:
+        report = queries.get_conversation_costs(conn, "hed", "2025-01-01T00:00:00+00:00")
+
+        (conversation,) = report["conversations"]
+        for quick in (conversation["quick"], report["totals"]["quick"]):
+            assert (quick["turns"], quick["errors"]) == (1, 0)
+            assert (quick["input_tokens"], quick["cost"]) == (300, 1.5)
+        assert report["totals"]["total_cost"] == 1.5

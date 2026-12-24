@@ -32,6 +32,7 @@ letting the reasoning stay buried in a PR nobody will reread.
 | [0016](0016-model-classes.md) | A model class names a tier; one table says which model it is today |
 | [0017](0017-notebook-import-and-tabs.md) | The notebook page imports a chat's notebook and keeps named notebooks as tabs, on the widget's request, with every path and import checked, amending 0012 |
 | [0018](0018-claude-on-amazon-bedrock.md) | Serve platform-funded Claude from Amazon Bedrock; retire the Claude Platform on AWS |
+| [0019](0019-an-assistant-can-ask-another.md) | An assistant can ask another community's assistant, once, on the asking request's key |
 
 ## Adding a new ADR
 

@@ -73,12 +73,12 @@ def extract_text(content: str | list[Any]) -> str:
 
     The text-side counterpart of :func:`extract_citations`; both flatten one
     kind of signal out of :func:`classify_content_blocks`. It is deliberately
-    not the answer-assembly path: since the API layer began interleaving
-    ``[n]`` markers with the text (``_build_answer_with_citations`` in
-    ``src/api/routers/community.py``), this function has no production
-    caller, because an answer assembled through it would carry citations no
-    client could place. Use it when plain text really is what you want, such
-    as inspecting what a response said.
+    not how a reader's answer is assembled: that interleaves ``[n]`` markers
+    with the text (``_build_answer_with_citations`` in
+    ``src/api/routers/community.py``), and an answer assembled through this
+    function would carry citations no client could place. Its production
+    caller is ``_peer_answer`` there, which hands one assistant's answer to
+    another and must leave those numbers out.
 
     Args:
         content: A message's ``content``: a plain string (the common case,
