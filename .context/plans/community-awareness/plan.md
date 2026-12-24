@@ -6,7 +6,7 @@ Status: draft for owner approval, 2026-12-23.
 
 Each assistant is isolated: no prompt names another OSA assistant.
 Ask the EEGLAB assistant for datasets and it has no dataset tool and no idea that the NEMAR assistant has one.
-Eight prompts tell the model to always attempt an answer, so the likely result is an answer from memory.
+Nine of the ten prompts tell the model to always attempt an answer, so the likely result is an answer from memory.
 The NWB (Neurodata Without Borders) prompt does the opposite and tells the model to decline.
 
 Epic #167 (February 2026) proposed peers declared per community and one tool per peer.
