@@ -22,6 +22,8 @@ the version being released and start a new `[Unreleased]` section above it.
   The peer runs on the asking request's key and model, sees the question only, and cannot ask further; at most two calls per reply, 45 s each, and none of its text reaches the reader directly.
   A peer that is running out of steps or time is told to answer with what it has, and an answer cut off at a length limit is passed on as incomplete.
   Each peer run has its own metrics row under the calling community (`<request id>:peer:<community id>`), which adds to its tokens and cost and not to its requests or errors, and the usage a reader sees includes it (after a handover, only the peers the analysis run asked). See ADR 0019.
+- **The widget says which assistant is being asked (#796)**: while `ask_community` runs, the status line reads "Asking the NEMAR assistant..." instead of "Working...".
+  The tool's `tool_start` event carries the asked community's short name in the new field `community_name`; no other event changes.
 
 ### Fixed
 
