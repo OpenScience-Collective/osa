@@ -31,6 +31,7 @@ from src.core.config.community import (
     MAX_CONFIGURED_CLIENT_TOOLS,
     MAX_IMPORT_BEFORE_SEAL,
     MAX_PRELUDE_CHARS,
+    MAX_REFERRAL,
     MODEL_INSTRUCTIONS_MAX_LENGTH,
     SEALED_IMPORT_ROOTS,
     BudgetConfig,
@@ -1556,6 +1557,27 @@ class TestCommunityConfig:
 
         with pytest.raises(ValidationError, match="kebab-case"):
             CommunityConfig(id="with.dots", name="Test", description="Test")
+
+    def test_referral_is_optional_and_stripped(self) -> None:
+        """Should default to None and strip surrounding whitespace."""
+        base = {"id": "test", "name": "Test", "description": "Test"}
+
+        assert CommunityConfig(**base).referral is None
+        assert CommunityConfig(**base, referral="  What it covers.\n").referral == "What it covers."
+
+    def test_referral_length_limit(self) -> None:
+        """Should accept a referral at the limit and reject one character more."""
+        base = {"id": "test", "name": "Test", "description": "Test"}
+
+        assert CommunityConfig(**base, referral="x" * MAX_REFERRAL).referral == "x" * MAX_REFERRAL
+        with pytest.raises(ValidationError, match="at most"):
+            CommunityConfig(**base, referral="x" * (MAX_REFERRAL + 1))
+
+    @pytest.mark.parametrize("referral", ["", "   ", "two\nlines", "two\r\nlines"])
+    def test_rejects_blank_or_multi_line_referral(self, referral: str) -> None:
+        """Should reject a referral that is blank or spans lines."""
+        with pytest.raises(ValidationError, match="referral must"):
+            CommunityConfig(id="test", name="Test", description="Test", referral=referral)
 
     def test_rejects_empty_id(self) -> None:
         """Should reject empty ID."""
