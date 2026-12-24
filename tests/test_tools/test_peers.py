@@ -1,0 +1,312 @@
+"""The ``ask_community`` tool alone: who may be asked, how often, for how long, and what
+comes back.
+
+The function that runs a peer is the tool's own parameter (the API layer passes the real
+one), so plain functions stand in for it here. The real assistants, graph and router are in
+``tests/test_api/test_ask_community.py``.
+"""
+
+import asyncio
+import contextvars
+import logging
+import time
+
+import pytest
+from langchain_core.messages import AIMessageChunk, HumanMessage
+
+from src.tools import peers as peers_module
+from src.tools.peers import (
+    ASK_COMMUNITY_TOOL_NAME,
+    MAX_PEER_CALLS,
+    MAX_QUESTION_CHARS,
+    Peer,
+    PeerAnswer,
+    PeerAsk,
+    PeerSource,
+    create_ask_community_tool,
+)
+from tests.helpers.chat_models import StreamingScriptedChatModel
+
+ALPHA = Peer("alpha", "Alpha (A Standard)", "https://demo.example/alpha")
+BETA = Peer("beta", "Beta Assistant", "https://demo.example/beta")
+QUESTION = "Which alpha term marks a stimulus?"
+SECRET = "sk-secret-in-an-error"
+
+
+def _tool(run_peer, *, citations: bool = True, timeout_s: float | None = None, available=None):
+    return create_ask_community_tool(
+        caller_id="caller",
+        available=available or (lambda: [ALPHA, BETA]),
+        run_peer=run_peer,
+        citations=citations,
+        timeout_s=timeout_s,
+    )
+
+
+def _ask(tool, community_id: str = "alpha", question: str = QUESTION):
+    return tool.ainvoke({"community_id": community_id, "question": question})
+
+
+class Recorder:
+    """Runs no assistant: remembers who was asked what, and answers."""
+
+    def __init__(self, answer: PeerAnswer | None = None) -> None:
+        self.asked: list[tuple[str, str]] = []
+        self.answer = answer or PeerAnswer("An answer.")
+
+    async def __call__(self, ask: PeerAsk) -> PeerAnswer:
+        self.asked.append((ask.community_id, ask.question))
+        await asyncio.sleep(0)
+        return self.answer
+
+
+def test_the_model_sees_one_tool_with_two_arguments():
+    tool = _tool(Recorder())
+
+    assert tool.name == ASK_COMMUNITY_TOOL_NAME
+    assert set(tool.args) == {"community_id", "question"}
+    assert all(arg["description"] for arg in tool.args.values())
+
+
+class TestWhoMayBeAsked:
+    @pytest.mark.parametrize("community_id", ["nobody", "caller", "", "Alpha (A Standard)"])
+    async def test_any_other_id_is_refused_with_the_valid_ones(self, community_id):
+        run = Recorder()
+
+        reply = await _ask(_tool(run), community_id)
+
+        assert run.asked == []
+        assert "alpha, beta" in reply
+
+    async def test_a_community_that_stopped_being_available_is_refused(self):
+        listed = [ALPHA, BETA]
+        run = Recorder()
+        tool = _tool(run, available=lambda: listed)
+        listed.remove(ALPHA)
+
+        assert "The ids you can ask are: beta." in await _ask(tool)
+        assert run.asked == []
+
+    async def test_a_refusal_does_not_use_up_a_call(self):
+        run = Recorder()
+        tool = _tool(run)
+        for _ in range(MAX_PEER_CALLS + 1):
+            await _ask(tool, "nobody")
+
+        await _ask(tool)
+
+        assert len(run.asked) == 1
+
+
+class TestTheQuestion:
+    @pytest.mark.parametrize("question", ["", "  \n ", "x" * (MAX_QUESTION_CHARS + 1)])
+    async def test_an_empty_or_too_long_one_is_refused(self, question):
+        run = Recorder()
+
+        assert "must be 1 to 2000 characters" in await _ask(_tool(run), question=question)
+        assert run.asked == []
+
+    @pytest.mark.parametrize("question", ["x", "x" * MAX_QUESTION_CHARS])
+    async def test_the_bounds_are_allowed(self, question):
+        run = Recorder()
+        await _ask(_tool(run), question=question)
+        assert run.asked == [("alpha", question)]
+
+
+class TestTwoCallsPerRun:
+    async def test_a_third_call_is_refused_and_names_the_link(self):
+        run = Recorder()
+        tool = _tool(run)
+        await _ask(tool)
+        await _ask(tool, "beta")
+
+        reply = await _ask(tool)
+
+        assert [asked for asked, _ in run.asked] == ["alpha", "beta"]
+        assert "not asked" in reply and ALPHA.link in reply
+
+    @pytest.mark.parametrize("wanted", [2, 3])
+    async def test_calls_made_in_parallel_are_counted_together(self, wanted):
+        running = 0
+        most_at_once = 0
+        ran = 0
+
+        async def run(_ask: PeerAsk) -> PeerAnswer:
+            nonlocal running, most_at_once, ran
+            ran += 1
+            running += 1
+            most_at_once = max(most_at_once, running)
+            await asyncio.sleep(0.05)
+            running -= 1
+            return PeerAnswer("An answer.")
+
+        tool = _tool(run)
+        replies = await asyncio.gather(*(_ask(tool) for _ in range(wanted)))
+
+        assert ran == most_at_once == 2
+        assert sum(isinstance(reply, list) for reply in replies) == 2
+
+
+class TestIsolation:
+    async def test_the_peer_sees_no_context_value_of_the_caller(self):
+        value = contextvars.ContextVar("value", default="empty")
+        value.set("the caller's")
+        seen = []
+
+        async def run(_ask: PeerAsk) -> PeerAnswer:
+            seen.append(value.get())
+            return PeerAnswer("An answer.")
+
+        await _ask(_tool(run))
+
+        assert seen == ["empty"]
+
+
+class TestStopping:
+    async def test_a_slow_peer_is_cancelled_at_the_limit(self):
+        asks: list[PeerAsk] = []
+        cancelled = []
+
+        async def run(ask: PeerAsk) -> PeerAnswer:
+            asks.append(ask)
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cancelled.append(ask.timed_out)
+                raise
+            return PeerAnswer("too late")
+
+        started = time.monotonic()
+        reply = await _ask(_tool(run, timeout_s=0.1))
+
+        assert time.monotonic() - started < 2
+        assert cancelled == [True]
+        assert "could not answer" in reply and ALPHA.link in reply
+        assert not peers_module._running
+
+    def test_the_limit_leaves_room_below_the_widgets_60_seconds(self):
+        assert peers_module.PEER_TIMEOUT_S + peers_module._CANCEL_GRACE_S < 60
+
+    async def test_cancelling_the_caller_cancels_the_peer(self):
+        started = asyncio.Event()
+        cancelled = []
+
+        async def run(ask: PeerAsk) -> PeerAnswer:
+            started.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cancelled.append(ask.timed_out)
+                raise
+            return PeerAnswer("nobody is listening")
+
+        call = asyncio.create_task(_ask(_tool(run)))
+        await started.wait()
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+        assert cancelled == [False]
+        assert not peers_module._running
+
+    async def test_a_model_call_in_a_thread_stops_at_its_next_chunk(self):
+        """Cancelling a task leaves the thread its model call runs in; the callbacks end it."""
+        sent = 0
+
+        class Endless(StreamingScriptedChatModel):
+            def _stream(self, *_args, **_kwargs):
+                nonlocal sent
+                while sent < 2000:
+                    sent += 1
+                    time.sleep(0.005)
+                    yield from super()._stream([HumanMessage("x")])
+
+        model = Endless(chunk_script=[[AIMessageChunk(content="more ")]])
+
+        def read(callbacks) -> None:
+            for _ in model.stream("x", config={"callbacks": callbacks}):
+                pass
+
+        async def run(ask: PeerAsk) -> PeerAnswer:
+            await asyncio.to_thread(read, ask.callbacks)
+            return PeerAnswer("too late")
+
+        await _ask(_tool(run, timeout_s=0.1))
+        await asyncio.sleep(0.1)
+        at_stop = sent
+        await asyncio.sleep(0.2)
+
+        assert 0 < at_stop < 2000
+        assert sent == at_stop
+
+
+class TestAPeerThatDoesNotAnswer:
+    @pytest.mark.parametrize("citations", [True, False])
+    async def test_an_error_becomes_a_plain_sentence(self, citations, caplog):
+        async def run(_ask: PeerAsk) -> PeerAnswer:
+            raise ValueError(f"{SECRET} while answering {QUESTION}")
+
+        with caplog.at_level(logging.DEBUG):
+            reply = await _ask(_tool(run, citations=citations))
+
+        assert reply == (
+            "The Alpha (A Standard) assistant could not answer this time. Do not answer that "
+            "part from memory: tell the reader to ask the Alpha (A Standard) assistant and "
+            "give its link, https://demo.example/alpha."
+        )
+        assert SECRET not in caplog.text and QUESTION not in caplog.text
+        assert "ValueError" in caplog.text and "test_peers.py" in caplog.text
+
+    @pytest.mark.parametrize("text", ["", " \n"])
+    async def test_an_empty_answer_does_too(self, text):
+        assert "could not answer" in await _ask(_tool(Recorder(PeerAnswer(text))))
+
+    async def test_a_peer_without_a_link_is_named_only(self):
+        tool = _tool(
+            Recorder(PeerAnswer("")), available=lambda: [Peer("alpha", "Alpha", link=None)]
+        )
+        assert (await _ask(tool)).endswith("tell the reader to ask the Alpha assistant.")
+
+
+class TestTheResult:
+    ANSWER = PeerAnswer(
+        "Sensory-event marks it.",
+        [
+            PeerSource("https://a.example/1", "Page one", "The passage."),
+            PeerSource("https://a.example/2", "", ""),
+        ],
+    )
+
+    async def test_citable_blocks_the_peer_first_then_its_sources(self):
+        blocks = await _ask(_tool(Recorder(self.ANSWER)))
+
+        assert [(b["source"], b["title"], b["content"][0]["text"]) for b in blocks] == [
+            (ALPHA.link, "Alpha (A Standard) assistant", "Sensory-event marks it."),
+            ("https://a.example/1", "Page one", "The passage."),
+            ("https://a.example/2", "https://a.example/2", "https://a.example/2"),
+        ]
+        assert all(b["type"] == "search_result" and b["citations"]["enabled"] for b in blocks)
+
+    async def test_a_string_when_the_callers_tools_return_strings(self):
+        text = await _ask(_tool(Recorder(self.ANSWER), citations=False))
+
+        assert text == (
+            "# Alpha (A Standard) assistant\n\nSource: https://demo.example/alpha\n\n"
+            "Sensory-event marks it.\n\nSources it cited:\n"
+            "- Page one: https://a.example/1\n- https://a.example/2: https://a.example/2"
+        )
+
+    async def test_a_name_that_ends_in_assistant_is_not_given_the_word_twice(self):
+        (block,) = await _ask(_tool(Recorder()), "beta")
+        assert block["title"] == "Beta Assistant"
+
+
+async def test_the_log_has_ids_and_lengths_only(caplog):
+    with caplog.at_level(logging.DEBUG):
+        await _ask(_tool(Recorder(PeerAnswer("A private answer."))))
+
+    (record,) = [r for r in caplog.records if r.name == "src.tools.peers"]
+    message = record.getMessage()
+    assert "caller asked alpha: answered" in message
+    assert f"question {len(QUESTION)} characters, answer 17" in message
+    assert QUESTION not in caplog.text and "A private answer." not in caplog.text
