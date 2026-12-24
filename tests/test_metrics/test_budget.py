@@ -7,7 +7,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
@@ -20,6 +20,7 @@ from src.metrics.budget import (
     DailySpendGate,
     check_budget,
     daily_spend_usd,
+    monthly_spend_usd,
 )
 from src.metrics.db import (
     PEER_ROW_MARK,
@@ -356,7 +357,12 @@ class Clock:
 
 
 def _spend(
-    cost: float, *, community_id: str = "hed", request_id: str = "r", at: datetime = NOON
+    cost: float,
+    *,
+    community_id: str = "hed",
+    request_id: str = "r",
+    at: datetime = NOON,
+    key_source: str | None = "platform",
 ) -> None:
     log_request(
         RequestLogEntry(
@@ -367,6 +373,7 @@ def _spend(
             community_id=community_id,
             status_code=200,
             estimated_cost=cost,
+            key_source=key_source,
         )
     )
 
@@ -392,8 +399,8 @@ def data_dir(monkeypatch, tmp_path) -> None:
 
 
 @pytest.mark.usefixtures("data_dir")
-class TestDailySpend:
-    """The one definition of a day's spend."""
+class TestSpend:
+    """The one definition of a community's spend, by the day and by the month."""
 
     DAY = NOON.date()
     MIDNIGHT = NOON.replace(hour=0)
@@ -422,6 +429,50 @@ class TestDailySpend:
             ).fetchone()
         assert bool(by_date) is counts
 
+    @pytest.mark.parametrize(
+        ("at", "counts"),
+        [
+            (datetime(2026, 2, 28, 23, 59, 59, 999999, tzinfo=UTC), False),
+            (datetime(2026, 3, 1, tzinfo=UTC), True),
+            (NOON, True),
+            (datetime(2026, 3, 31, 23, 59, 59, 999999, tzinfo=UTC), True),
+            (datetime(2026, 4, 1, tzinfo=UTC), False),
+        ],
+    )
+    def test_the_month_is_the_utc_month_of_the_stored_timestamp(self, at, counts):
+        """And the same rows as SQLite's own reading of the timestamp gives."""
+        _spend(2.0, at=at)
+        with metrics_connection() as conn:
+            assert monthly_spend_usd("hed", conn, self.DAY) == (2.0 if counts else 0.0)
+            (by_month,) = conn.execute(
+                "SELECT COUNT(*) FROM request_log WHERE strftime('%Y-%m', timestamp) = '2026-03'"
+            ).fetchone()
+        assert bool(by_month) is counts
+
+    @pytest.mark.parametrize("day", [date(2026, 12, 31), date(2028, 2, 29), date(2027, 1, 31)])
+    def test_a_month_ends_where_the_next_begins(self, day):
+        noon = datetime(day.year, day.month, day.day, 12, tzinfo=UTC)
+        _spend(2.0, at=noon)
+        _spend(4.0, at=noon + timedelta(days=1))
+        with metrics_connection() as conn:
+            assert monthly_spend_usd("hed", conn, day) == 2.0
+
+    @pytest.mark.parametrize(
+        ("key_source", "counts"),
+        [("byok", False), ("community", True), ("platform", True), (None, True)],
+    )
+    def test_what_the_readers_own_key_paid_for_does_not_count(self, key_source, counts):
+        now = datetime.now(UTC)
+        # On both sides of midnight, so that the test may run across it.
+        for at in (now, now + timedelta(days=1)):
+            _spend(4.0, at=at, key_source=key_source)
+            _spend(4.0, at=at, key_source=key_source, request_id=f"r{PEER_ROW_MARK}bids")
+
+        with metrics_connection() as conn:
+            assert (daily_spend_usd("hed", conn) > 0) is counts
+            assert (monthly_spend_usd("hed", conn) > 0) is counts
+            assert check_budget("hed", _make_config(), conn).needs_alert is counts
+
     def test_check_budget_uses_it_for_today(self):
         now = datetime.now(UTC)
         # A different sum for each day, so that the test may run across midnight.
@@ -438,11 +489,12 @@ class TestDailySpend:
         assert before in (2.0, 4.0)
         assert set(sums) <= {before, after}
 
-    def test_the_index_serves_it(self):
+    @pytest.mark.parametrize("spend_usd", [daily_spend_usd, monthly_spend_usd])
+    def test_the_index_serves_it(self, spend_usd):
         statements: list[str] = []
         with metrics_connection() as conn:
             conn.set_trace_callback(statements.append)
-            daily_spend_usd("hed", conn, self.DAY)
+            spend_usd("hed", conn, self.DAY)
             conn.set_trace_callback(None)
             (statement,) = statements
             plan = " ".join(

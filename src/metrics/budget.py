@@ -79,15 +79,16 @@ class BudgetStatus:
         return self.daily_alert or self.monthly_alert
 
 
-def daily_spend_usd(community_id: str, conn: sqlite3.Connection, day: date | None = None) -> float:
-    """What a community has spent on a UTC day, today by default: the one definition of it.
+def _spend_usd(community_id: str, conn: sqlite3.Connection, first: date, end: date) -> float:
+    """What a community has spent from the UTC day ``first`` until the day ``end`` begins.
 
-    Every row counts, those of requests on a reader's own key included, for now (#798).
+    The one definition of a community's spend. A request on the reader's own key (``byok``)
+    costs the community nothing, so its rows are left out, and those of the assistants it
+    asked, which run on the same key. A row that does not say whose key paid counts.
 
-    Timestamps are stored as UTC ISO text (``now_iso``), which sorts by time, so a day is a
+    Timestamps are stored as UTC ISO text (``now_iso``), which sorts by time, so days are a
     range of text and the index on community and timestamp serves it.
     """
-    day = day or datetime.now(UTC).date()
     row = conn.execute(
         """
         SELECT COALESCE(SUM(estimated_cost), 0) as spend
@@ -95,10 +96,27 @@ def daily_spend_usd(community_id: str, conn: sqlite3.Connection, day: date | Non
         WHERE community_id = ?
           AND timestamp >= ?
           AND timestamp < ?
+          AND key_source IS NOT 'byok'
         """,
-        (community_id, day.isoformat(), (day + timedelta(days=1)).isoformat()),
+        (community_id, first.isoformat(), end.isoformat()),
     ).fetchone()
     return round(row["spend"], 6)
+
+
+def daily_spend_usd(community_id: str, conn: sqlite3.Connection, day: date | None = None) -> float:
+    """What a community has spent on a UTC day, today by default (see ``_spend_usd``)."""
+    day = day or datetime.now(UTC).date()
+    return _spend_usd(community_id, conn, day, day + timedelta(days=1))
+
+
+def monthly_spend_usd(
+    community_id: str, conn: sqlite3.Connection, day: date | None = None
+) -> float:
+    """What a community has spent in the UTC month of ``day``, today by default (see
+    ``_spend_usd``)."""
+    first = (day or datetime.now(UTC).date()).replace(day=1)
+    # The 32nd day from the first is always in the next month.
+    return _spend_usd(community_id, conn, first, (first + timedelta(days=31)).replace(day=1))
 
 
 def check_budget(
@@ -118,21 +136,11 @@ def check_budget(
     Returns:
         BudgetStatus with current spend and limit info.
     """
-    # Monthly spend (current month UTC)
-    monthly_row = conn.execute(
-        """
-        SELECT COALESCE(SUM(estimated_cost), 0) as spend
-        FROM request_log
-        WHERE community_id = ?
-          AND strftime('%Y-%m', timestamp) = strftime('%Y-%m', 'now')
-        """,
-        (community_id,),
-    ).fetchone()
-
+    today = datetime.now(UTC).date()
     return BudgetStatus(
         community_id=community_id,
-        daily_spend_usd=daily_spend_usd(community_id, conn),
-        monthly_spend_usd=round(monthly_row["spend"], 6),
+        daily_spend_usd=daily_spend_usd(community_id, conn, today),
+        monthly_spend_usd=monthly_spend_usd(community_id, conn, today),
         daily_limit_usd=config.daily_limit_usd,
         monthly_limit_usd=config.monthly_limit_usd,
         alert_threshold_pct=config.alert_threshold_pct,
