@@ -5,7 +5,8 @@ Date: 2026-12-23
 ## Status
 
 Accepted.
-Off by default (`ASK_COMMUNITY_ENABLED`) until the live check in `.context/plans/community-awareness/plan.md` passes.
+The live check in `.context/plans/community-awareness/plan.md` passed on 2026-12-23.
+Asking is on for the development deployment and, from 0.8.24, for production, through `ASK_COMMUNITY_ENABLED`, whose default stays off.
 
 ## Context
 
