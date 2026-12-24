@@ -30,13 +30,14 @@ If you run OSA yourself, your own configuration decides the model provider, logg
 | --- | --- | --- |
 | Your message | Always | To answer it. |
 | A conversation id | From the second message on (the server issues it) | To continue the same conversation. Sent whether or not you share usage data; the server only stops writing it to the usage log. |
-| A note that you turned off "Share usage data" | When that choice in the Privacy choices dialog is off (on by default) | So the server leaves the conversation id and tool names out of that request's usage row and makes no trace of it (see [What is stored](#what-is-stored)). |
+| A note that you turned off "Share usage data" | When that choice in the Privacy choices dialog is off (on by default) | So the server leaves the conversation id and tool names out of that request's usage rows and makes no trace of it (see [What is stored](#what-is-stored)). |
 | The page's full address (including anything after a `?` or `#`) and its title | When "Use this page for answers" in the Privacy choices dialog is on (the default) | So the assistant knows where you are; it may also read that public page to answer. (A URL, or uniform resource locator, is the page's web address.) Check the address bar before you leave sharing on. |
 | The dataset the page shows, and the community's instructions for that page | On pages that set them (for example a NEMAR dataset page) | The question is usually about that dataset. Sent whether or not you use the page's address. |
 | The text of earlier turns in this chat | When the server may have lost the conversation (after a reload, or after more than 24 hours), and with your first question after **Ask a follow-up** on an AI Mode overview, which opens the chat with the overview as its first reply | To restore the conversation. Text only: never code runs, results or figures. |
 | The results of code you allow to run in your browser, and your decision on a plan | When the assistant runs code or proposes a plan | Printed output, any error text, a short summary, the names of files the run saved, the run time and up to three figures; for a plan, the steps as you left them and any note you wrote. So the assistant can continue the analysis. Code you edit and run yourself is never sent. |
 | Your memory budget setting | When code can run | So the assistant sizes its reads. |
 | Your search words (or the corrected words, when the search corrected a typo), its filters, how many results matched, and the top ten results on the page | For a search of three or more words while AI Mode is on in a community's dataset search (on nemar.org, the search on the Home and Discover pages, where AI Mode is on by default) | To write a short overview of the results. The overview, with the search words and filters it was written for, is kept in the server's memory for 24 hours, and the same search with the same results gets that one. Its usage record never holds a conversation identifier or tool names. |
+| A question to another OSA community's assistant, in the assistant's own words | When the assistant you are using finds that another one covers part of your question better, at most twice per reply | To answer that part. The other assistant sees only that question, not your conversation, your page or your files. The assistant that writes it is told to leave out personal details, file contents and text of your conversation. The other assistant runs on the same OSA server, with the same model and key as your request, and may look things up with its own community's services. |
 | Your own application programming interface (API) key | Only if you enter one in Settings | To call the provider with your key. It is stored in this browser and sent with each request through the Cloudflare Worker and the OSA server, which do not write it to disk. |
 
 ## Where it goes
@@ -57,6 +58,7 @@ If you run OSA yourself, your own configuration decides the model provider, logg
 4. **Community tools and your browser's downloads.**
    When the assistant looks something up, the service it asks receives that lookup;
    for example, NEMAR's dataset server (`mcp.nemar.org`) receives the dataset ids and search terms.
+   This holds for another community's assistant that was asked, too.
    When code runs in your browser, your browser fetches the recording directly from the community's data host;
    the data does not pass through OSA.
    When code first runs, your browser downloads the Python runtime from the jsDelivr content delivery network,
@@ -74,7 +76,8 @@ a restart or a busy server clears it sooner.
 Figures are not kept, and the conversation is never written to disk.
 
 **On the OSA server, on disk: usage metrics.**
-One row per request:
+One row per request, and one for each other assistant that was asked, which says which one it was.
+A row holds:
 the time, the community, the endpoint, the model, token counts, the estimated cost,
 the names of the tools used, the status, the duration,
 whether the quick or the analysis model answered, whether your own key paid for it,
@@ -83,6 +86,7 @@ and, unless you turned off "Share usage data", the conversation id, and the id o
 With that choice off, a request's row still holds the counts, the estimated cost, the tier and the timing,
 so budgets add up, but it has no conversation id, no tool names and no trace id,
 and no trace of the request is made.
+The row of another assistant that was asked follows the same rule, and does not say which one it was.
 The dataset a page names is still sent with the question, as the table says.
 Your thumbs and comments are still received, but with usage sharing off they are not attached to a trace.
 No usage-metrics row holds your question, the reply, the page's address or your IP address.

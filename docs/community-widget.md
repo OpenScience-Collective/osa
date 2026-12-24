@@ -1150,6 +1150,7 @@ A community whose embedder sets `allowPageContext: false` has no "Use this page"
 What `share_usage: false` changes on the server, and what it leaves:
 
 - The request still runs, and its `request_log` row keeps the timestamp, community, endpoint, model, tokens, cost, tier, key source, status, duration, `tool_call_count` and `request_id`, so the community's budget and `osa metrics cost-report` still add up.
+- Each other assistant the reply asked (`ask_community`) has a row of its own, on the same terms: its `request_id` is `<request id>:peer:1`, then `:peer:2`, where a shared request's names the community asked (`<request id>:peer:nemar`), and the server log lines that carry the request's id do not name it either.
 - The row has no `conversation_id` (so it cannot be grouped into a conversation), no `tools_called` and no Langfuse trace id.
 - No Langfuse trace is made for the request (`create_community_assistant(trace=False)`), so no trace holds its messages and tool calls.
 - Feedback (thumbs and free text) is still received and stored, but a thumb on an opted-out answer is not attached to a Langfuse trace as a score, because the answer has none.
