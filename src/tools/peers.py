@@ -90,6 +90,11 @@ class Peer:
     link: str | None
 
     @property
+    def short_name(self) -> str:
+        """The name without what it stands for: HED, of "HED (Hierarchical Event Descriptors)"."""
+        return self.name.partition(" (")[0].strip()
+
+    @property
     def label(self) -> str:
         """What to call it in a sentence. One community's name already ends in Assistant."""
         return self.name if self.name.lower().endswith("assistant") else f"{self.name} assistant"

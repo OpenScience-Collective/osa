@@ -34,6 +34,7 @@ import pytest
 from src.assistants import discover_assistants, registry
 from src.assistants.community import CommunityAssistant, PageContext
 from src.core.config.community import FULL_OUTPUT_TOOL_NAME, CommunityConfig
+from src.tools.peers import ASK_COMMUNITY_TOOL_NAME, Peer
 from tests.helpers.chat_models import ScriptedChatModel
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -107,8 +108,7 @@ def every_tool() -> list[dict[str, str | bool]]:
     return entries
 
 
-@pytest.fixture(scope="module")
-def classified(every_tool: list[dict[str, str | bool]]) -> list[dict]:
+def _classify(entries: list[dict]) -> list[dict]:
     bun = shutil.which("bun")
     if bun is None:
         if os.environ.get("CI"):
@@ -116,7 +116,7 @@ def classified(every_tool: list[dict[str, str | bool]]) -> list[dict]:
         pytest.skip("bun is not on PATH")
     result = subprocess.run(
         [bun, str(CLASSIFIER)],
-        input=json.dumps(every_tool),
+        input=json.dumps(entries),
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
@@ -124,6 +124,11 @@ def classified(every_tool: list[dict[str, str | bool]]) -> list[dict]:
     )
     assert result.returncode == 0, f"the classifier failed:\n{result.stderr}"
     return json.loads(result.stdout)
+
+
+@pytest.fixture(scope="module")
+def classified(every_tool: list[dict[str, str | bool]]) -> list[dict]:
+    return _classify(every_tool)
 
 
 def test_every_real_tool_gets_a_label_that_says_what_it_does(classified: list[dict]) -> None:
@@ -174,3 +179,50 @@ def test_code_is_said_only_of_tools_that_run_code(classified: list[dict]) -> Non
             )
         if entry["runtime_tool"]:
             assert entry["running"]["kind"] == "code", entry
+
+
+def _asking(community_name: object) -> dict:
+    (entry,) = _classify(
+        [{"name": ASK_COMMUNITY_TOOL_NAME, "community": "eeglab", "community_name": community_name}]
+    )
+    return entry
+
+
+def test_every_community_is_asked_by_its_short_name() -> None:
+    discover_assistants()
+    names = [Peer(info.id, info.name, None).short_name for info in registry.list_all()]
+    entries = _classify(
+        [
+            {"name": ASK_COMMUNITY_TOOL_NAME, "community": "x", "community_name": name}
+            for name in names
+        ]
+    )
+    assert any(name.lower().endswith("assistant") for name in names), names
+    for name, entry in zip(names, entries, strict=True):
+        assert "(" not in name
+        said = name if name.lower().endswith("assistant") else f"{name} assistant"
+        assert entry["running"] == {"kind": "ask", "label": f"Asking the {said}..."}
+        assert entry["writing"]["label"] == "Asking another assistant..."
+        assert len(entry["running"]["label"]) <= 56
+
+
+@pytest.mark.parametrize("missing", [None, "", "  ", 7, {"name": "NEMAR"}])
+def test_an_asked_assistant_without_a_name_is_another_assistant(missing: object) -> None:
+    assert _asking(missing)["running"]["label"] == "Asking another assistant..."
+
+
+def test_a_long_name_is_cut_and_put_on_one_line() -> None:
+    label = _asking("A very\nlong " + "name " * 40)["running"]["label"]
+    assert label.startswith("Asking the A very long name")
+    assert label.endswith(" assistant...")
+    assert len(label) <= 56
+
+
+def test_a_name_is_read_for_no_other_tool() -> None:
+    plain, named = _classify(
+        [
+            {"name": "nemar_search_datasets", "community": "eeglab"},
+            {"name": "nemar_search_datasets", "community": "eeglab", "community_name": "HED"},
+        ]
+    )
+    assert plain["running"] == named["running"]

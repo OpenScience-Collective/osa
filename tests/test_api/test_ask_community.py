@@ -344,6 +344,37 @@ class TestTheReadersStream:
         assert (PEER_WORD in response.text) == leaks
         assert ("thinking" in kinds) == leaks
 
+    @streamed
+    def test_only_the_question_to_another_assistant_names_a_community(self, client, rig, route):
+        """The name is the asked one's, short, for the widget's status line. An id that the
+        tool refuses, the caller's own included, has none, and neither has another tool,
+        even one that is given a community's id."""
+        long_name = registry.get(PEER).name
+        assert " (" in long_name
+        own_tool = _anthropic_call(
+            "search_eeglab_discussions", "toolu_own", {"query": PEER, "community_id": PEER}, index=9
+        )
+        asked = _calls(
+            (f" {PEER} ", PEER_QUESTION), ("nobody", PEER_QUESTION), (CALLER, PEER_QUESTION)
+        )
+        rig.caller_script = [[*own_tool, *asked], SAY_CALLER]
+
+        events = _events(_post(client, route, stream=True))
+
+        started = [event for event in events if event["event"] == "tool_start"]
+        named = {
+            (event["name"], event["input"].get("community_id")): event.get("community_name")
+            for event in started
+        }
+        assert len(started) == 4
+        assert named.pop((ASK_COMMUNITY_TOOL_NAME, f" {PEER} ")) == long_name.split(" (")[0]
+        assert set(named.values()) == {None}
+        assert {name for name, _ in named} == {
+            ASK_COMMUNITY_TOOL_NAME,
+            "search_eeglab_discussions",
+        }
+        assert sum("community_name" in event for event in events) == 1
+
 
 class TestWhatThePeerIs:
     def test_it_is_the_other_assistant_without_the_tool(self, client, rig):

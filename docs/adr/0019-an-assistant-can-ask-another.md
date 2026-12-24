@@ -74,4 +74,4 @@ One tool, `ask_community(community_id, question)`, builds the named assistant, r
   The row says how many calls that was, and the reader's usage is marked `partial`.
 - A thread that is waiting on the network when its peer is stopped (a document, an MCP server's tool list, a provider that sends nothing) ends when that request does; its result is dropped.
 - The reader waits up to 45 s for each call, two at most.
-  The widget says "Working..." until it has a better label (phase A3 of the plan).
+  The widget says which assistant is being asked, such as "Asking the NEMAR assistant..." (#796).
