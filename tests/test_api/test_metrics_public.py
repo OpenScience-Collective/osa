@@ -151,6 +151,32 @@ class TestPublicOverview:
         # 1 error out of 4 requests = 0.25
         assert data["error_rate"] == 0.25
 
+    @pytest.mark.usefixtures("noauth_env")
+    def test_unregistered_communities_are_left_out(self, client, isolated_metrics):
+        """Neither rows logged earlier nor a new request add a made-up community."""
+        from src.assistants.registry import registry
+
+        before = client.get("/metrics/public/overview").json()
+        log_request(
+            RequestLogEntry(
+                request_id="crawler",
+                timestamp="2025-01-16T10:00:00+00:00",
+                endpoint="/${BASE_PATH}/metrics/public",
+                method="GET",
+                community_id="${BASE_PATH}",
+                duration_ms=1.0,
+                status_code=404,
+            ),
+            db_path=isolated_metrics,
+        )
+        assert client.get("/${escapeHtml(url)}/metrics/public").status_code == 404
+
+        after = client.get("/metrics/public/overview").json()
+        assert after == before
+        assert {c["community_id"] for c in after["communities"]} == {
+            info.id for info in registry.list_available()
+        }
+
     @pytest.mark.usefixtures("isolated_metrics", "noauth_env")
     def test_community_breakdown_no_sensitive_fields(self, client):
         response = client.get("/metrics/public/overview")

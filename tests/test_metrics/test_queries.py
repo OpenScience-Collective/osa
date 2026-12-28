@@ -243,6 +243,17 @@ class TestGetOverview:
         finally:
             conn.close()
 
+    def test_overview_lists_only_registered_communities(self, populated_db):
+        from src.metrics.queries import get_overview
+
+        conn = get_metrics_connection(populated_db)
+        try:
+            result = get_overview(conn, registered_communities=["hed"])
+            assert [c["community_id"] for c in result["communities"]] == ["hed"]
+            assert result["total_requests"] == 5
+        finally:
+            conn.close()
+
     def test_error_rate_in_overview(self, populated_db):
         from src.metrics.queries import get_overview
 

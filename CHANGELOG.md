@@ -13,6 +13,11 @@ the version being released and start a new `[Unreleased]` section above it.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The status page lists only real communities**: a crawler requested unrendered template paths such as `/${BASE_PATH}/metrics/public`, and each first path segment was logged and shown as a community.
+  The metrics overviews now cover registered communities only, which also hides the rows already logged, and a request for an unknown community is no longer logged under its name.
+
 ## [0.8.24] - 2026-12-24
 
 ### Added

@@ -22,6 +22,7 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.requests import Request
 from starlette.responses import Response
 
+from src.assistants import registry
 from src.metrics.db import RequestLogEntry, log_request, now_iso
 
 logger = logging.getLogger(__name__)
@@ -38,7 +39,9 @@ def _extract_community_id(path: str) -> str | None:
 
     Matches patterns like /{community_id}/ask, /{community_id}/metrics/public,
     /{community_id}/sessions, etc. Returns None for non-community routes
-    (health, sync, global metrics, docs).
+    (health, sync, global metrics, docs) and for a first segment that is not a
+    registered community: anyone can request /anything/chat, and the ID is shown
+    on the public status page.
     """
     parts = path.strip("/").split("/")
     if not parts or not parts[0]:
@@ -47,7 +50,7 @@ def _extract_community_id(path: str) -> str | None:
     if parts[0] in _RESERVED_PREFIXES:
         return None
     # Single segment (e.g., /health) or community with sub-path
-    if len(parts) >= 2 and parts[1] in _COMMUNITY_SUFFIXES:
+    if len(parts) >= 2 and parts[1] in _COMMUNITY_SUFFIXES and parts[0] in registry:
         return parts[0]
     return None
 
