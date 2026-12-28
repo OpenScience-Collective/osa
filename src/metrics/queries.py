@@ -19,12 +19,21 @@ logger = logging.getLogger(__name__)
 # error of its own, and its duration is inside the request's.
 _IS_REQUEST = f"instr(request_id, '{PEER_ROW_MARK}') = 0"
 
+# Limits rows to the communities in the JSON array bound to ``:communities``; NULL keeps all.
+# Rows logged before the middleware checked the registry can hold any first path segment.
+_IS_LISTED = "(:communities IS NULL OR community_id IN (SELECT value FROM json_each(:communities)))"
+
 # SQLite strftime patterns for time-bucketed queries
 _PERIOD_FORMAT_MAP = {
     "daily": "%Y-%m-%d",
     "weekly": "%Y-W%W",
     "monthly": "%Y-%m",
 }
+
+
+def _as_json(communities: list[str] | None) -> str | None:
+    """The value to bind to ``:communities`` in ``_IS_LISTED``."""
+    return None if communities is None else json.dumps(communities)
 
 
 def _validate_period(period: str) -> str:
@@ -178,11 +187,16 @@ def get_usage_stats(
     }
 
 
-def get_overview(conn: sqlite3.Connection) -> dict[str, Any]:
+def get_overview(
+    conn: sqlite3.Connection,
+    registered_communities: list[str] | None = None,
+) -> dict[str, Any]:
     """Get cross-community metrics overview.
 
     Args:
         conn: SQLite connection.
+        registered_communities: If provided, the breakdown lists only these communities.
+            The totals still cover every request.
 
     Returns:
         Dict with total stats and per-community breakdown.
@@ -212,10 +226,11 @@ def get_overview(conn: sqlite3.Connection) -> dict[str, Any]:
             COALESCE(AVG(CASE WHEN {_IS_REQUEST} THEN duration_ms END), 0) as avg_duration_ms,
             COALESCE(SUM(estimated_cost), 0) as estimated_cost
         FROM request_log
-        WHERE community_id IS NOT NULL
+        WHERE community_id IS NOT NULL AND {_IS_LISTED}
         GROUP BY community_id
         ORDER BY requests DESC
-        """
+        """,
+        {"communities": _as_json(registered_communities)},
     ).fetchall()
 
     return {
@@ -331,13 +346,15 @@ def get_public_overview(
 
     Args:
         conn: SQLite connection.
-        registered_communities: If provided, ensures all these communities
-            appear in the response even if they have zero logged requests.
+        registered_communities: If provided, exactly these communities are counted
+            and listed, including those with zero logged requests.
 
     Returns:
         Dict with total_requests, error_rate, communities_active,
         and per-community request counts.
     """
+    listed = {"communities": _as_json(registered_communities)}
+
     # Only count community-scoped requests, not infrastructure endpoints
     totals = conn.execute(
         f"""
@@ -345,8 +362,9 @@ def get_public_overview(
             COUNT(*) as total_requests,
             COUNT(CASE WHEN status_code >= 400 THEN 1 END) as total_errors
         FROM request_log
-        WHERE community_id IS NOT NULL AND {_IS_REQUEST}
-        """
+        WHERE community_id IS NOT NULL AND {_IS_REQUEST} AND {_IS_LISTED}
+        """,
+        listed,
     ).fetchone()
 
     total_req = totals["total_requests"]
@@ -358,10 +376,11 @@ def get_public_overview(
             COUNT(*) as requests,
             COUNT(CASE WHEN status_code >= 400 THEN 1 END) as errors
         FROM request_log
-        WHERE community_id IS NOT NULL AND {_IS_REQUEST}
+        WHERE community_id IS NOT NULL AND {_IS_REQUEST} AND {_IS_LISTED}
         GROUP BY community_id
         ORDER BY requests DESC
-        """
+        """,
+        listed,
     ).fetchall()
 
     # Build community data from DB results

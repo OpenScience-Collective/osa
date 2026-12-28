@@ -11,6 +11,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 
 from src.api.security import RequireScopedAuth
+from src.assistants import registry
 from src.metrics.db import metrics_connection
 from src.metrics.queries import (
     get_community_summary,
@@ -26,6 +27,11 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/metrics", tags=["Metrics"])
 
 
+def _registered_ids() -> list[str]:
+    """IDs of all registered communities."""
+    return [info.id for info in registry.list_all()]
+
+
 @router.get("/overview")
 async def metrics_overview(auth: RequireScopedAuth) -> dict[str, Any]:
     """Get cross-community metrics overview.
@@ -36,7 +42,7 @@ async def metrics_overview(auth: RequireScopedAuth) -> dict[str, Any]:
     try:
         with metrics_connection() as conn:
             if auth.role == "admin":
-                return get_overview(conn)
+                return get_overview(conn, registered_communities=_registered_ids())
             # Community-scoped: return summary for just their community
             return get_community_summary(auth.community_id, conn)
     except sqlite3.Error:
@@ -126,7 +132,7 @@ async def quality_overview(auth: RequireScopedAuth) -> dict[str, Any]:
             if auth.role == "community":
                 return get_quality_summary(auth.community_id, conn)
             # Admin: aggregate quality across all communities
-            overview = get_overview(conn)
+            overview = get_overview(conn, registered_communities=_registered_ids())
             communities_data = overview.get("communities", [])
             summaries = []
             for c in communities_data:

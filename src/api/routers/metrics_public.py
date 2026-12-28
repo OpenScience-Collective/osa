@@ -28,7 +28,7 @@ async def public_overview() -> dict[str, Any]:
 
     Returns total requests, error rate, active community count,
     and per-community request counts. No tokens, costs, or model info.
-    All registered communities appear even if they have zero requests.
+    Lists exactly the available communities, even those with zero requests.
     """
     registered = [info.id for info in registry.list_available()]
     try:
