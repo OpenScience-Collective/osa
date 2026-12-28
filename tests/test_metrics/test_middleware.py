@@ -6,7 +6,11 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
+from src.assistants import discover_assistants, registry
 from src.metrics.middleware import MetricsMiddleware, _extract_community_id
+
+if not registry.list_all():
+    discover_assistants()
 
 
 class TestExtractCommunityId:
@@ -37,6 +41,12 @@ class TestExtractCommunityId:
         """Paths under community that don't match known suffixes return None."""
         assert _extract_community_id("/hed/unknown") is None
         assert _extract_community_id("/hed/something/else") is None
+
+    @pytest.mark.parametrize("segment", ["${BASE_PATH}", "${escapeHtml(url)}", "no-such-community"])
+    def test_returns_none_for_unregistered_community(self, segment):
+        """A crawler's made-up path is not a community."""
+        assert _extract_community_id(f"/{segment}/metrics/public") is None
+        assert _extract_community_id(f"/{segment}/chat") is None
 
 
 class TestMetricsMiddleware:
