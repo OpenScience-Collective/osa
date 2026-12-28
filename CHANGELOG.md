@@ -13,6 +13,8 @@ the version being released and start a new `[Unreleased]` section above it.
 
 ## [Unreleased]
 
+## [0.8.25] - 2026-12-28
+
 ### Fixed
 
 - **The status page lists only real communities**: a crawler requested unrendered template paths such as `/${BASE_PATH}/metrics/public`, and each first path segment was logged and shown as a community.
